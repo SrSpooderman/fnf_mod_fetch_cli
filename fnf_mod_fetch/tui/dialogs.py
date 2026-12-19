@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from textual import on, work
@@ -16,7 +17,6 @@ from textual.worker import get_current_worker
 
 from fnf_mod_fetch import engines, installer
 from fnf_mod_fetch.config import Game
-from fnf_mod_fetch.gamebanana import ModDetails, ModFile
 
 
 class ConfirmDialog(ModalScreen[bool]):
@@ -192,25 +192,71 @@ class GamePickerDialog(ModalScreen["str | None"]):
         self.dismiss(event.option.id)
 
 
-class InstallDialog(ModalScreen["Path | None"]):
-    """Download and install one file, showing progress.
+class PathDialog(ModalScreen["Path | None"]):
+    """Ask for a folder path; dismisses with the expanded Path or None."""
 
-    Dismisses with the installed folder, or None if it failed or was cancelled.
+    BINDINGS = [Binding("escape", "dismiss(None)", "Cancelar")]
+
+    def __init__(self, title: str, text: str, value: Path | None) -> None:
+        super().__init__()
+        self.title_text, self.text, self.value = title, text, value
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog wide"):
+            yield Label(self.title_text, classes="dialog-title")
+            yield Label(self.text, classes="dialog-text")
+            yield Input(str(self.value or ""), id="path")
+            yield Label("", id="error", classes="dialog-error")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Guardar", id="save", variant="primary")
+                yield Button("Cancelar", id="cancel")
+
+    def on_mount(self) -> None:
+        self.query_one(Input).focus()
+
+    def _submit(self) -> None:
+        raw = self.query_one(Input).value.strip()
+        if not raw:
+            self.query_one("#error", Label).update("Escribe una ruta.")
+            return
+        self.dismiss(Path(raw).expanduser())
+
+    @on(Input.Submitted)
+    def _submitted(self) -> None:
+        self._submit()
+
+    @on(Button.Pressed)
+    def _pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "save":
+            self._submit()
+        else:
+            self.dismiss(None)
+
+
+Job = Callable[[Callable[[int, int], None], Callable[[], bool]], Path]
+
+
+class InstallDialog(ModalScreen["Path | None"]):
+    """Run a download-and-install job, showing progress.
+
+    ``job(progress, cancelled)`` does the work in a thread and returns the
+    installed folder. Dismisses with that folder, or None if it failed or was
+    cancelled (the error stays visible until the user closes the dialog).
     """
 
     BINDINGS = [Binding("escape", "cancel", "Cancelar")]
 
-    def __init__(self, details: ModDetails, file: ModFile, mods_dir: Path, overwrite: bool) -> None:
+    def __init__(self, title: str, file_name: str, size: int, job: Job) -> None:
         super().__init__()
-        self.details, self.file, self.mods_dir, self.overwrite = details, file, mods_dir, overwrite
+        self.title_text, self.file_name, self.file_size, self.job = title, file_name, size, job
         self._cancel = False
         self._failed = False
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
-            yield Label(f"Instalando {self.details.name}", classes="dialog-title")
-            yield Label(self.file.name, id="status", classes="dialog-text")
-            yield ProgressBar(total=self.file.size or None, show_eta=True, id="bar")
+            yield Label(self.title_text, classes="dialog-title")
+            yield Label(self.file_name, id="status", classes="dialog-text")
+            yield ProgressBar(total=self.file_size or None, show_eta=True, id="bar")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Cancelar", id="cancel", variant="error")
 
@@ -229,7 +275,10 @@ class InstallDialog(ModalScreen["Path | None"]):
         self.action_cancel()
 
     def _progress(self, received: int, total: int) -> None:
-        self.query_one("#bar", ProgressBar).update(total=total or None, progress=received)
+        bar = self.query_one("#bar", ProgressBar)
+        bar.update(total=total or None, progress=received)
+        if total and received >= total:
+            self.query_one("#status", Label).update("Extrayendo…")
 
     def _finish(self, path: Path | None, error: str | None) -> None:
         button = self.query_one("#cancel", Button)
@@ -254,10 +303,7 @@ class InstallDialog(ModalScreen["Path | None"]):
                 self.app.call_from_thread(self._progress, received, total)
 
         try:
-            path = installer.install_mod(
-                self.details, self.file, self.mods_dir, overwrite=self.overwrite,
-                progress=progress, cancelled=lambda: self._cancel or worker.is_cancelled,
-            )
+            path = self.job(progress, lambda: self._cancel or worker.is_cancelled)
         except installer.InstallError as exc:
             self.app.call_from_thread(self._finish, None, str(exc))
         except Exception as exc:  # unexpected: show it instead of crashing the UI

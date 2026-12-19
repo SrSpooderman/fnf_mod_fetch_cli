@@ -17,20 +17,52 @@ def test_search_all_parses_records_engines_and_pagination(fake_gb, client):
     mods, more = client.search("sonic", 2)
     assert [m.name for m in mods] == ["Mod A", "Juego B", "C", "D"]
     assert more is True
-    assert [m.engine for m in mods] == ["psych", "exe", "vslice", None]
+    assert [m.engine for m in mods] == ["psych", "exe", "vslice", "legacy"]
     path, query = last_query(fake_gb)
     assert path.endswith("/Subfeed") and query["_sName"] == "sonic" and query["_nPage"] == "2"
 
 
-def test_search_by_engine_uses_category_filter(fake_gb, client):
-    fake_gb.set_search([(1, "Mod A", PSYCH)])
-    client.search("sonic", 1, "vslice")
-    path, query = last_query(fake_gb)
-    assert path == "/apiv11/Mod/Index"
-    assert query["_aFilters[Generic_Category]"] == "29202"
-    assert query["_aFilters[Generic_Name]"] == "contains,sonic"
-    client.search("", 1, "psych")
-    assert "_aFilters[Generic_Name]" not in last_query(fake_gb)[1]
+def queries(fake_gb, start=0):
+    result = []
+    for raw in fake_gb.requests[start:]:
+        url = urlparse(raw)
+        result.append((url.path, {k: v[0] for k, v in parse_qs(url.query).items()}))
+    return result
+
+
+def test_search_by_engine_uses_category_games_and_legacy(fake_gb, client):
+    fake_gb.set_search([(1, "Mod A", PSYCH)],
+                       games=[(8, "Juego completo", EXE)],
+                       legacy=[(5, "Skin X [Psych Online]", LEGACY), (6, "Skin para V-Slice", LEGACY),
+                               (1, "Mod A psych duplicado", LEGACY)])
+    mods, _ = client.search("skin", 1, "psych")
+    (p1, q1), (p2, q2), (p3, q3) = queries(fake_gb)
+    assert p1 == p2 == p3 == "/apiv11/Mod/Index"
+    assert q1["_aFilters[Generic_Category]"] == "28367" and q1["_aFilters[Generic_Name]"] == "contains,skin"
+    assert q2["_aFilters[Generic_Category]"] == "3827" and q2["_aFilters[Generic_Name]"] == "contains,skin"
+    assert q3["_aFilters[Generic_Category]"] == "43772" and q3["_nPerpage"] == "50"
+    # engine, then full games, then Legacy mentioning the engine; no duplicates
+    assert [(m.id, m.engine) for m in mods] == [(1, "psych"), (8, "exe"), (5, "legacy")]
+
+
+def test_empty_engine_search_uses_keyword_for_legacy(fake_gb, client):
+    fake_gb.set_search([], legacy=[(7, "Algo vslice", LEGACY)])
+    mods, _ = client.search("", 1, "vslice")
+    (_, q1), (_, q2), (_, q3) = queries(fake_gb)
+    assert "_aFilters[Generic_Name]" not in q1 and "_aFilters[Generic_Name]" not in q2
+    assert q3["_aFilters[Generic_Name]"] == "contains,v-slice" and q3["_nPerpage"] == "15"
+    assert [m.id for m in mods] == [7]
+
+
+def test_more_pages_if_either_source_has_more(fake_gb, client):
+    fake_gb.set_search([(1, "A", PSYCH)], complete=True)
+    assert client.search("", 1, "psych")[1] is False
+    fake_gb.routes["/apiv11/Mod/Index"] = lambda q: fake_gb._feed(
+        [], complete=q.get("_aFilters[Generic_Category]") != str(LEGACY))
+    assert client.search("", 1, "psych")[1] is True
+
+
+def test_search_by_engine_rejects_unknown_engine(client):
     with pytest.raises(GameBananaError):
         client.search("x", 1, "inventado")
 

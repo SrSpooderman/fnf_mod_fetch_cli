@@ -33,6 +33,7 @@ class Settings:
     games: list[Game] = field(default_factory=list)
     active: str | None = None
     scope: str = "engine"
+    games_dir: Path | None = None  # full games (Executables), RF-21
 
     def get(self, name: str) -> Game | None:
         return next((g for g in self.games if g.name == name), None)
@@ -72,6 +73,10 @@ def validate_game(game: Game) -> None:
         raise ConfigError(f"Motor desconocido {game.engine!r}. Opciones: {', '.join(ENGINES)}")
     if not str(game.mods_dir).strip():
         raise ConfigError("La carpeta de mods no puede estar vacía")
+
+
+def default_games_dir(home: Path | None = None) -> Path:
+    return (home or Path.home()) / "Games" / "FNF"
 
 
 def config_path() -> Path:
@@ -123,6 +128,8 @@ def dumps(settings: Settings) -> str:
     if settings.active:
         lines.append(f"active = {_toml_str(settings.active)}")
     lines.append(f"scope = {_toml_str(settings.scope)}")
+    if settings.games_dir:
+        lines.append(f"games_dir = {_toml_str(str(settings.games_dir))}")
     for game in settings.games:
         lines += ["", "[[games]]", f"name = {_toml_str(game.name)}",
                   f"engine = {_toml_str(game.engine)}", f"mods_dir = {_toml_str(str(game.mods_dir))}"]
@@ -147,6 +154,8 @@ def load(path: Path | None = None) -> Settings | None:
     except ValueError as exc:
         raise ConfigError(f"{path} no es válido: {exc}") from exc
     settings = Settings(scope=data.get("scope") if data.get("scope") in SCOPES else "engine")
+    if isinstance(data.get("games_dir"), str) and data["games_dir"].strip():
+        settings.games_dir = Path(data["games_dir"]).expanduser()
     for item in data.get("games") or []:
         try:
             game = Game(str(item["name"]), str(item.get("engine", DEFAULT_ENGINE)), Path(item["mods_dir"]).expanduser())

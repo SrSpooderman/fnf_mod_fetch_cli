@@ -1,4 +1,4 @@
-"""Download, verification and installation of mods into a ``mods/`` folder."""
+"""Download, verification and installation of mods (``mods/``) and full games."""
 
 from __future__ import annotations
 
@@ -6,16 +6,16 @@ import hashlib
 import json
 import re
 import shutil
+import os
 import stat
 import tempfile
 import urllib.error
 import urllib.request
-import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-from fnf_mod_fetch import engines
+from fnf_mod_fetch import archives, engines
 from fnf_mod_fetch.gamebanana import TIMEOUT, USER_AGENT, ModDetails, ModFile
 
 MARKER = ".fnf-mod-fetch.json"
@@ -40,10 +40,10 @@ class InstallError(Exception):
 
 
 class MissingModsDirError(InstallError):
-    """The mods folder does not exist. It is never created implicitly."""
+    """The mods (or games) folder does not exist. It is never created implicitly."""
 
-    def __init__(self, path: Path) -> None:
-        super().__init__(f"La carpeta de mods no existe: {path}")
+    def __init__(self, path: Path, what: str = "mods") -> None:
+        super().__init__(f"La carpeta de {what} no existe: {path}")
         self.path = path
 
 
@@ -51,8 +51,14 @@ class ModExistsError(InstallError):
     """The target folder already exists and overwriting was not allowed."""
 
     def __init__(self, path: Path) -> None:
-        super().__init__(f"Ya existe {path.name} en la carpeta de mods")
+        super().__init__(f"Ya existe {path.name} en {path.parent}")
         self.path = path
+
+
+@dataclass(frozen=True)
+class Executable:
+    path: Path
+    windows: bool
 
 
 @dataclass(frozen=True)
@@ -70,18 +76,27 @@ def safe_folder_name(name: str) -> str:
 
 
 def blocking_reason(details: ModDetails, file: ModFile) -> str | None:
-    """Return why a file cannot be installed as a mod, or None if it can."""
+    """Return why a file cannot be installed as a mod, or None if it can.
+
+    Full games are not refused for good: they go through install_game.
+    """
     if details.is_executable:
-        return (
-            "Este mod es un juego completo (categoría Executables), no un mod para "
-            f"Psych Engine. Descárgalo desde {details.url} y ejecútalo por separado."
-        )
-    if not file.is_zip:
-        return (
-            f"{file.name} no es un .zip y no se puede extraer automáticamente. "
-            f"Descárgalo desde {details.url}."
-        )
-    return None
+        return "Este mod es un juego completo (categoría Executables): se instala en la carpeta de juegos."
+    return format_reason(details, file)
+
+
+def format_reason(details: ModDetails, file: ModFile) -> str | None:
+    """Return why the file's archive format cannot be extracted here, or None."""
+    reason = archives.can_extract(file.name)
+    return f"{reason}\nTambién puedes descargarlo desde {details.url}." if reason else None
+
+
+def analysis_warning(file: ModFile) -> str | None:
+    """Warn when GameBanana's file analysis is not "ok" (RF-25)."""
+    if file.analysis.lower() == "ok":
+        return None
+    return (f"El análisis de GameBanana de {file.name} no es «ok» (resultado: {file.analysis}). "
+            "Puede contener algo no deseado.")
 
 
 def engine_mismatch(details: ModDetails, game_engine: str) -> str | None:
@@ -98,9 +113,9 @@ def engine_mismatch(details: ModDetails, game_engine: str) -> str | None:
     return None
 
 
-def require_mods_dir(mods_dir: Path) -> None:
+def require_mods_dir(mods_dir: Path, what: str = "mods") -> None:
     if not mods_dir.is_dir():
-        raise MissingModsDirError(mods_dir)
+        raise MissingModsDirError(mods_dir, what)
 
 
 def list_installed(mods_dir: Path) -> list[InstalledMod]:
@@ -174,26 +189,16 @@ def download(url: str, dest: Path, expected_md5: str | None = None,
     return dest
 
 
-def _check_members(archive: zipfile.ZipFile) -> None:
-    for info in archive.infolist():
-        name = info.filename.replace("\\", "/")
-        parts = PurePosixPath(name).parts
-        if name.startswith("/") or re.match(r"^[A-Za-z]:", name) or ".." in parts:
-            raise InstallError(f"El zip contiene una ruta peligrosa: {info.filename}")
-        if stat.S_ISLNK(info.external_attr >> 16):
-            raise InstallError(f"El zip contiene un enlace simbólico: {info.filename}")
+def _content_root(extracted: Path, allow_exe: bool = False) -> Path:
+    """Find the folder that holds the content inside an extracted archive.
 
-
-def _content_root(extracted: Path) -> Path:
-    """Find the folder that holds the mod content inside an extracted zip.
-
-    Why it exists: many zips wrap the mod in one or more extra folders (for
-    example ``ModName/`` or ``mods/ModName/``), sometimes next to a loose
+    Why it exists: many archives wrap the mod in one or more extra folders
+    (for example ``ModName/`` or ``mods/ModName/``), sometimes next to a loose
     readme; Psych Engine only sees the mod if its content sits directly in
     ``mods/<folder>/``. A wrapper is a single folder that is not a content
     folder such as ``songs``; loose documentation files beside it are ignored
-    when deciding and moved into it. Raises InstallError if the zip looks like
-    a whole game (it contains an .exe).
+    when deciding and moved into it. For mods (``allow_exe`` False) raises
+    InstallError if the archive looks like a whole game (it contains an .exe).
     """
     root = extracted
     while True:
@@ -207,41 +212,68 @@ def _content_root(extracted: Path) -> Path:
             root = rest[0]
             continue
         break
-    if any(e.suffix.lower() == ".exe" for e in root.iterdir() if e.is_file()):
-        raise InstallError("El zip contiene un ejecutable: parece un juego completo, no un mod")
+    if not allow_exe and any(e.suffix.lower() == ".exe" for e in root.iterdir() if e.is_file()):
+        raise InstallError("El archivo contiene un ejecutable: parece un juego completo, no un mod")
     return root
 
 
-def install_zip(zip_path: Path, mods_dir: Path, folder: str, overwrite: bool = False,
-                marker: dict | None = None) -> Path:
-    """Extract a mod zip into ``mods_dir/folder`` and return the final path.
+def install_archive(archive_path: Path, parent: Path, folder: str, overwrite: bool = False,
+                    marker: dict | None = None, file_name: str | None = None,
+                    allow_exe: bool = False, what: str = "mods") -> Path:
+    """Extract an archive into ``parent/folder`` and return the final path.
 
-    Raises MissingModsDirError if ``mods_dir`` does not exist, ModExistsError
-    if the folder exists and ``overwrite`` is False, and InstallError for
-    invalid or unsafe archives. The existing folder is only replaced after the
-    new content was extracted successfully.
+    ``file_name`` is the original name and decides the format (.zip, .rar,
+    .7z). Raises MissingModsDirError if ``parent`` does not exist,
+    ModExistsError if the folder exists and ``overwrite`` is False, and
+    InstallError for invalid or unsafe archives. The existing folder is only
+    replaced after the new content was extracted successfully.
     """
-    require_mods_dir(mods_dir)
-    target = _inside(mods_dir, folder)
+    require_mods_dir(parent, what)
+    target = _inside(parent, folder)
     if target.exists() and not overwrite:
         raise ModExistsError(target)
-    with tempfile.TemporaryDirectory(prefix=".fnf-mod-fetch-", dir=mods_dir) as tmp:
+    with tempfile.TemporaryDirectory(prefix=".fnf-mod-fetch-", dir=parent) as tmp:
         extracted = Path(tmp) / "x"
+        extracted.mkdir()
         try:
-            with zipfile.ZipFile(zip_path) as archive:
-                _check_members(archive)
-                archive.extractall(extracted)
-        except zipfile.BadZipFile as exc:
-            raise InstallError("El archivo descargado no es un zip válido") from exc
-        if not extracted.exists() or not any(extracted.iterdir()):
-            raise InstallError("El zip está vacío")
-        root = _content_root(extracted)
+            archives.extract(archive_path, extracted, file_name or archive_path.name)
+        except archives.ArchiveError as exc:
+            raise InstallError(str(exc)) from exc
+        if not any(extracted.iterdir()):
+            raise InstallError("El archivo está vacío")
+        root = _content_root(extracted, allow_exe)
         if marker is not None:
             (root / MARKER).write_text(json.dumps(marker, ensure_ascii=False), encoding="utf-8")
         if target.exists():
             shutil.rmtree(target)
         shutil.move(str(root), str(target))
     return target
+
+
+def install_zip(zip_path: Path, mods_dir: Path, folder: str, overwrite: bool = False,
+                marker: dict | None = None) -> Path:
+    """Extract a mod zip into ``mods_dir/folder`` (see install_archive)."""
+    return install_archive(zip_path, mods_dir, folder, overwrite, marker, file_name="mod.zip")
+
+
+def _download_and_install(details: ModDetails, file: ModFile, parent: Path, overwrite: bool,
+                          progress: ProgressCallback | None, cancelled: Callable[[], bool] | None,
+                          allow_exe: bool, what: str) -> Path:
+    reason = format_reason(details, file)
+    if reason:
+        raise InstallError(reason)
+    require_mods_dir(parent, what)
+    folder = safe_folder_name(details.name)
+    if (parent / folder).exists() and not overwrite:
+        raise ModExistsError(parent / folder)
+    # Download next to the destination: /tmp is often RAM-backed and files can
+    # be hundreds of MB.
+    with tempfile.TemporaryDirectory(prefix=".fnf-mod-fetch-dl-", dir=parent) as tmp:
+        archive = download(file.url, Path(tmp) / ("download" + archives.suffix_of(file.name)),
+                           file.md5, progress, cancelled)
+        marker = {"id": details.id, "name": details.name, "file": file.name, "url": details.url}
+        return install_archive(archive, parent, folder, overwrite=overwrite, marker=marker,
+                               file_name=file.name, allow_exe=allow_exe, what=what)
 
 
 def install_mod(details: ModDetails, file: ModFile, mods_dir: Path, overwrite: bool = False,
@@ -254,14 +286,86 @@ def install_mod(details: ModDetails, file: ModFile, mods_dir: Path, overwrite: b
     reason = blocking_reason(details, file)
     if reason:
         raise InstallError(reason)
-    require_mods_dir(mods_dir)
-    folder = safe_folder_name(details.name)
-    target = mods_dir / folder
-    if target.exists() and not overwrite:
-        raise ModExistsError(target)
-    # Download next to the destination: /tmp is often RAM-backed and mods can
-    # be hundreds of MB.
-    with tempfile.TemporaryDirectory(prefix=".fnf-mod-fetch-dl-", dir=mods_dir) as tmp:
-        zip_path = download(file.url, Path(tmp) / "mod.zip", file.md5, progress, cancelled)
-        marker = {"id": details.id, "name": details.name, "file": file.name, "url": details.url}
-        return install_zip(zip_path, mods_dir, folder, overwrite=overwrite, marker=marker)
+    return _download_and_install(details, file, mods_dir, overwrite, progress, cancelled,
+                                 allow_exe=False, what="mods")
+
+
+def install_game(details: ModDetails, file: ModFile, games_dir: Path, overwrite: bool = False,
+                 progress: ProgressCallback | None = None,
+                 cancelled: Callable[[], bool] | None = None) -> Path:
+    """Download and extract a full game into ``games_dir/<name>``.
+
+    Linux executables found inside get the executable permission. Raises
+    MissingModsDirError (what="juegos") before downloading if ``games_dir`` is
+    missing.
+    """
+    target = _download_and_install(details, file, games_dir, overwrite, progress, cancelled,
+                                   allow_exe=True, what="juegos")
+    find_executables(target, make_executable=True)
+    return target
+
+
+# Executables that are installers or helpers, not the game itself.
+_HELPER_EXE = re.compile(r"(unins\d*|crash|vc_?redist|dxsetup|directx|setup)", re.I)
+_LINUX_SUFFIXES = {"", ".x86_64", ".appimage", ".sh"}
+
+
+def _is_elf(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            return handle.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def find_executables(folder: Path, make_executable: bool = False, max_depth: int = 2) -> list[Executable]:
+    """Find the game executables in ``folder``, shallowest first.
+
+    Why it exists: after extracting a full game the user needs to know which
+    file to launch. ``.exe`` files are Windows games (installer helpers are
+    skipped); Linux games are ELF files without a library extension, or
+    ``.x86_64``/``.AppImage``/``.sh``. With ``make_executable`` the Linux ones
+    get ``chmod +x``, since zip archives often lose that permission.
+    """
+    found: list[tuple[int, Executable]] = []
+    base_depth = len(folder.parts)
+    for current, dirs, files in os.walk(folder):
+        depth = len(Path(current).parts) - base_depth
+        if depth >= max_depth:
+            dirs[:] = []
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d.lower() not in ("assets", "mods")]
+        for name in files:
+            path = Path(current) / name
+            suffix = path.suffix.lower()
+            if suffix == ".exe":
+                if not _HELPER_EXE.search(path.stem):
+                    found.append((depth, Executable(path, True)))
+            elif suffix in _LINUX_SUFFIXES and (suffix in (".x86_64", ".appimage", ".sh") or _is_elf(path)):
+                if make_executable:
+                    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                found.append((depth, Executable(path, False)))
+    return [e for _, e in sorted(found, key=lambda item: (item[0], str(item[1].path).lower()))]
+
+
+def launch_help(folder: Path, executables: list[Executable]) -> str:
+    """Text explaining how to start an installed full game."""
+    if not executables:
+        return (f"Instalado en {folder}.\nNo se ha encontrado ningún ejecutable: revisa la carpeta "
+                "y las instrucciones del mod.")
+    lines = [f"Instalado en {folder}.", ""]
+    linux = [e for e in executables if not e.windows]
+    windows = [e for e in executables if e.windows]
+    if linux:
+        lines.append("Ejecutable de Linux (ya tiene permiso de ejecución):")
+        lines += [f"  {e.path}" for e in linux[:3]]
+        lines.append("")
+    if windows:
+        lines.append("Ejecutable de Windows:")
+        lines += [f"  {e.path}" for e in windows[:3]]
+        lines += [
+            "",
+            "Para jugarlo en Linux con Steam: Juegos → Añadir un juego que no es de Steam → "
+            "Examinar y elige el .exe; después Propiedades → Compatibilidad → activa Proton.",
+            "Con Lutris: Añadir juego → Añadir juego instalado localmente → runner Wine.",
+        ]
+    return "\n".join(lines).rstrip()

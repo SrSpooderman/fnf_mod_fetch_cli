@@ -42,7 +42,14 @@ def test_search_uses_engine_of_active_game(fake_gb, client, capsys, mods_dir):
     fake_gb.set_search([(1, "Mod A", VSLICE)])
     code, out = run(capsys, client, "search", "algo")
     assert code == 0 and "V-Slice" in out and "Mod A" in out
-    assert "/Mod/Index" in fake_gb.requests[-1] and "29202" in fake_gb.requests[-1]
+    assert any("/Mod/Index" in r and "29202" in unquote(r) for r in fake_gb.requests)
+
+
+def test_search_by_engine_marks_legacy(fake_gb, client, capsys, mods_dir):
+    save_game(mods_dir)
+    fake_gb.set_search([(1, "Mod A", PSYCH)], legacy=[(9, "Viejo [Psych]", 43772)])
+    code, out = run(capsys, client, "search")
+    assert "Mod A  —" in out and "Viejo [Psych] [Legacy]" in out
 
 
 def test_search_all_marks_engines(fake_gb, client, capsys, mods_dir):
@@ -116,7 +123,7 @@ def test_several_files_and_executables(fake_gb, client, capsys, mods_dir):
     assert code == 0 and (mods_dir / "Varios" / "data" / "b").exists()
     assert run(capsys, client, "install", "4", "--file", "9")[0] == 1
     code, out = run(capsys, client, "install", "9")
-    assert code == 1 and "juego completo" in out
+    assert code == 1 and "config games-dir" in out  # no games folder and no terminal
 
 
 # ------------------------------------------------------------------ missing folder (RF-16)
@@ -187,7 +194,7 @@ def test_game_option(fake_gb, client, capsys, mods_dir, tmp_path):
     save_game(mods_dir, "codename", name="B")
     fake_gb.set_search([])
     run(capsys, client, "--game", "B", "search")
-    assert "34764" in unquote(fake_gb.requests[-1])
+    assert any("34764" in unquote(r) for r in fake_gb.requests)
     code, out = run(capsys, client, "--game", "Nadie", "search")
     assert code == 1 and "Nadie" in out
 
@@ -203,3 +210,36 @@ def test_broken_config_is_reported(client, capsys):
 def test_errors_are_reported_without_traceback(fake_gb, client, capsys):
     code, out = run(capsys, client, "files", "404")
     assert code == 1 and out.startswith("\nError:")
+
+
+# ------------------------------------------------------------------ full games
+def test_install_full_game_asks_games_dir_first_time(fake_gb, client, capsys, tmp_path, tty):
+    fake_gb.add_mod(9, "Juego", {"j.zip": make_zip({"Juego/Juego.exe": "MZ"})}, category=EXE)
+    games = tmp_path / "mis-juegos"
+    tty.extend([str(games), "c"])  # path, then create it
+    code, out = run(capsys, client, "install", "9")
+    assert code == 0 and (games / "Juego" / "Juego.exe").exists()
+    assert "Proton" in out and config.load().games_dir == games.resolve()
+    code, out = run(capsys, client, "list", "--games")
+    assert "Juego  (GameBanana 9)" in out
+    code, _ = run(capsys, client, "remove", "--games", "-y", "Juego")
+    assert code == 0 and not (games / "Juego").exists()
+
+
+def test_install_full_game_with_configured_dir(fake_gb, client, capsys, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_interactive", lambda: False)
+    games = tmp_path / "g"
+    assert run(capsys, client, "config", "games-dir", str(games), "--create")[0] == 0
+    fake_gb.add_mod(9, "Juego", {"j.zip": make_zip({"Juego.exe": "MZ"})}, category=EXE)
+    code, out = run(capsys, client, "install", "9")
+    assert code == 0 and (games / "Juego" / "Juego.exe").exists()
+    assert "Carpeta de juegos completos: " + str(games.resolve()) in run(capsys, client, "config")[1]
+
+
+def test_suspicious_file_asks_confirmation(fake_gb, client, capsys, mods_dir, tty):
+    save_game(mods_dir)
+    fake_gb.add_mod(3, "Raro", {"mod.zip": make_zip({"data/x": "1"})})
+    fake_gb.routes["/apiv11/Mod/3/ProfilePage"]["_aFiles"][0]["_sAnalysisResult"] = "suspicious"
+    tty.append("n")
+    code, out = run(capsys, client, "install", "3")
+    assert code == 1 and "análisis" in tty.prompts[-1] and not (mods_dir / "Raro").exists()

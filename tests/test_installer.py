@@ -2,6 +2,7 @@ import io
 import json
 import stat
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -38,10 +39,18 @@ def test_safe_folder_name(raw, expected):
     assert installer.safe_folder_name(raw) == expected
 
 
-def test_blocking_reason():
-    assert installer.blocking_reason(details(EXE), mod_file()) is not None
-    assert installer.blocking_reason(details(), mod_file("mod.rar")) is not None
+def test_blocking_reason(monkeypatch):
+    assert "carpeta de juegos" in installer.blocking_reason(details(EXE), mod_file())
+    assert installer.blocking_reason(details(), mod_file("mod.exe")) is not None
     assert installer.blocking_reason(details(), mod_file("MOD.ZIP")) is None
+    monkeypatch.setattr("fnf_mod_fetch.archives.find_tools", lambda suffix: [])
+    assert "unrar" in installer.blocking_reason(details(), mod_file("mod.rar"))
+
+
+def test_analysis_warning():
+    assert installer.analysis_warning(mod_file()) is None
+    suspicious = ModFile(1, "x.zip", 1, "u", None, "suspicious")
+    assert "suspicious" in installer.analysis_warning(suspicious)
 
 
 @pytest.mark.parametrize("category,game_engine,warns", [
@@ -209,3 +218,39 @@ def test_install_mod_refuses_executables_before_downloading(fake_gb, client, tmp
     with pytest.raises(installer.InstallError, match="juego completo"):
         installer.install_mod(d, d.files[0], tmp_path / "mods")
     assert len(fake_gb.requests) == before
+
+
+# --------------------------------------------------------------- full games
+ELF = b"\x7fELF" + b"\0" * 60
+
+
+def test_install_game_keeps_exe_and_marks_linux_executables(fake_gb, client, tmp_path):
+    games = tmp_path / "games"
+    games.mkdir()
+    fake_gb.add_mod(20, "Vs Juego", {"juego.zip": make_zip({
+        "VsJuego/VsJuego.exe": "MZ", "VsJuego/unins000.exe": "MZ", "VsJuego/lime.ndll": ELF,
+        "VsJuego/VsJuegoLinux": ELF, "VsJuego/assets/x.png": "1"})}, category=EXE)
+    d = client.details(20)
+    target = installer.install_game(d, d.files[0], games)
+    assert target == games / "Vs Juego" and (target / "VsJuego.exe").exists()
+    exes = installer.find_executables(target)
+    assert [(e.path.name, e.windows) for e in exes] == [("VsJuego.exe", True), ("VsJuegoLinux", False)]
+    assert (target / "VsJuegoLinux").stat().st_mode & stat.S_IXUSR
+    assert not (target / "lime.ndll").stat().st_mode & stat.S_IXUSR
+    assert installer.list_installed(games)[0].mod_id == 20
+
+
+def test_install_game_requires_games_dir(fake_gb, client, tmp_path):
+    fake_gb.add_mod(21, "Juego", {"j.zip": make_zip({"a.exe": "MZ"})}, category=EXE)
+    d = client.details(21)
+    with pytest.raises(installer.MissingModsDirError, match="juegos"):
+        installer.install_game(d, d.files[0], tmp_path / "no-existe")
+
+
+def test_launch_help():
+    folder = Path("/juegos/X")
+    text = installer.launch_help(folder, [installer.Executable(folder / "X.exe", True)])
+    assert "Proton" in text and "/juegos/X/X.exe" in text
+    linux = installer.launch_help(folder, [installer.Executable(folder / "X", False)])
+    assert "Linux" in linux and "Proton" not in linux
+    assert "ningún ejecutable" in installer.launch_help(folder, [])

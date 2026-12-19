@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from fnf_mod_fetch import __version__, config, detect, engines, installer
+from fnf_mod_fetch import __version__, archives, config, detect, engines, installer
 from fnf_mod_fetch.config import ConfigError, Game, Settings
 from fnf_mod_fetch.gamebanana import GameBananaClient, GameBananaError, ModDetails, ModFile
 
@@ -121,7 +121,7 @@ def cmd_search(args: argparse.Namespace, client: GameBananaClient) -> int:
         return 0
     for m in mods:
         tag = engines.tag(m.engine)
-        show = tag and (m.is_executable or engine is None)
+        show = tag and m.engine != engine
         print(f"{m.id:>8}  {m.name}{f' [{tag}]' if show else ''}  — {m.author}")
     if more:
         print(f"\nHay más resultados: --page {args.page + 1}")
@@ -160,27 +160,74 @@ class _Progress:
             print(f"\r  {_size(received)}", end="", flush=True)
 
 
-def cmd_install(args: argparse.Namespace, client: GameBananaClient) -> int:
-    game = _game(args)
-    details = client.details(args.id)
+def _games_dir(interactive_setup: bool = True) -> Path:
+    """Return an existing games folder, asking for it the first time (RF-21)."""
+    settings = config.load() or Settings()
+    path = settings.games_dir
+    if path is None:
+        default = config.default_games_dir()
+        if not (interactive_setup and _interactive()):
+            raise CliError("No hay carpeta de juegos configurada. Usa:\n"
+                           f"  fnf-mod-fetch config games-dir {default} --create")
+        answer = _ask(f"Carpeta para juegos completos [{default}]: ")
+        path = Path(answer).expanduser() if answer else default
+    final = ensure_mods_dir(path)
+    if settings.games_dir != final.resolve():
+        settings.games_dir = final.resolve()
+        config.save(settings)
+        print(f"Carpeta de juegos guardada: {settings.games_dir}")
+    return settings.games_dir
+
+
+def _choose_file(args: argparse.Namespace, details: ModDetails) -> ModFile | None:
     if not details.files:
         _print_files(details)
-        return 1
+        return None
     if args.file is None and len(details.files) > 1:
         _print_files(details)
         print("\nEl mod tiene varios archivos: elige uno con --file N.")
-        return 1
+        return None
     index = (args.file or 1) - 1
     if not 0 <= index < len(details.files):
         print(f"--file debe estar entre 1 y {len(details.files)}.")
+        return None
+    return details.files[index]
+
+
+def _install_game(args: argparse.Namespace, details: ModDetails, file: ModFile) -> int:
+    reason = installer.format_reason(details, file)
+    if reason:
+        print(reason)
         return 1
-    file: ModFile = details.files[index]
+    games_dir = _games_dir()
+    target = games_dir / installer.safe_folder_name(details.name)
+    if target.exists() and not args.force and not _confirm(f"Ya existe {target.name}. ¿Sobrescribir?", args):
+        print("Cancelado.")
+        return 1
+    print(f"Juego completo. Descargando {file.name} ({_size(file.size)}) en {games_dir}…")
+    path = installer.install_game(details, file, games_dir, overwrite=True, progress=_Progress())
+    print("\n" + installer.launch_help(path, installer.find_executables(path)))
+    return 0
+
+
+def cmd_install(args: argparse.Namespace, client: GameBananaClient) -> int:
+    details = client.details(args.id)
+    file = _choose_file(args, details)
+    if file is None:
+        return 1
+    warning = installer.analysis_warning(file)
+    if warning and not _confirm(f"{warning} ¿Continuar?", args):
+        print("Cancelado.")
+        return 1
+    if details.is_executable:
+        return _install_game(args, details, file)
+    game = _game(args)
     reason = installer.blocking_reason(details, file)
     if reason:
         print(reason)
         return 1
-    warning = installer.engine_mismatch(details, game.engine)
-    if warning and not _confirm(f"{warning} ¿Instalar igualmente?", args):
+    mismatch = installer.engine_mismatch(details, game.engine)
+    if mismatch and not _confirm(f"{mismatch} ¿Instalar igualmente?", args):
         print("Cancelado.")
         return 1
     game = _game_with_existing_dir(args)
@@ -194,23 +241,31 @@ def cmd_install(args: argparse.Namespace, client: GameBananaClient) -> int:
     return 0
 
 
-def cmd_list(args: argparse.Namespace, client: GameBananaClient) -> int:
+def _target_dir(args: argparse.Namespace) -> tuple[str, Path]:
+    """Folder that ``list``/``remove`` work on: the game's mods/ or the games folder."""
+    if args.games:
+        return "Juegos completos", _games_dir(interactive_setup=False)
     game = _game_with_existing_dir(args)
-    mods = installer.list_installed(game.mods_dir)
-    print(f"{game.name} ({engines.label(game.engine)}): {game.mods_dir}\n")
-    if not mods:
-        print("No hay mods instalados.")
-    for m in mods:
+    return f"{game.name} ({engines.label(game.engine)})", game.mods_dir
+
+
+def cmd_list(args: argparse.Namespace, client: GameBananaClient) -> int:
+    title, folder = _target_dir(args)
+    items = installer.list_installed(folder)
+    print(f"{title}: {folder}\n")
+    if not items:
+        print("No hay nada instalado.")
+    for m in items:
         print(f"{m.folder}" + (f"  (GameBanana {m.mod_id})" if m.mod_id else ""))
     return 0
 
 
 def cmd_remove(args: argparse.Namespace, client: GameBananaClient) -> int:
-    game = _game_with_existing_dir(args)
-    if not _confirm(f"¿Eliminar {args.folder} de {game.name}?", args):
+    title, folder = _target_dir(args)
+    if not _confirm(f"¿Eliminar {args.folder} de {title}?", args):
         print("Cancelado.")
         return 1
-    installer.remove_mod(game.mods_dir, args.folder)
+    installer.remove_mod(folder, args.folder)
     print(f"Eliminado {args.folder}")
     return 0
 
@@ -223,12 +278,12 @@ def _describe(game: Game, active: bool) -> str:
 
 
 def cmd_config_show(args: argparse.Namespace, client: GameBananaClient) -> int:
-    settings = config.load()
+    settings = config.load() or Settings()
     print(f"Archivo: {config.config_path()}")
-    if not settings or not settings.games:
+    print(f"Búsqueda por defecto: {'motor del juego' if settings.scope == 'engine' else 'todo FNF'}")
+    print(f"Carpeta de juegos completos: {settings.games_dir or 'sin configurar'}\n")
+    if not settings.games:
         print("No hay juegos configurados. Usa 'config detect' o 'config add'.")
-        return 0
-    print(f"Búsqueda por defecto: {'motor del juego' if settings.scope == 'engine' else 'todo FNF'}\n")
     for game in settings.games:
         print(_describe(game, game.name == settings.active))
     return 0
@@ -267,6 +322,15 @@ def cmd_config_scope(args: argparse.Namespace, client: GameBananaClient) -> int:
     settings.scope = args.scope
     config.save(settings)
     print(f"Búsqueda por defecto: {'motor del juego' if args.scope == 'engine' else 'todo FNF'}")
+    return 0
+
+
+def cmd_config_games_dir(args: argparse.Namespace, client: GameBananaClient) -> int:
+    settings = config.load() or Settings()
+    path = ensure_mods_dir(Path(args.path).expanduser(), create=args.create)
+    settings.games_dir = path.resolve()
+    config.save(settings)
+    print(f"Carpeta de juegos completos: {settings.games_dir}")
     return 0
 
 
@@ -312,10 +376,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_install)
 
     p = sub.add_parser("list", help="listar mods instalados")
+    p.add_argument("--games", action="store_true", help="listar los juegos completos instalados")
     p.set_defaults(func=cmd_list)
 
     p = sub.add_parser("remove", help="eliminar un mod instalado")
     p.add_argument("folder", help="nombre de la carpeta (ver 'list')")
+    p.add_argument("--games", action="store_true", help="eliminar un juego completo")
     p.add_argument("-y", "--yes", action="store_true", help="no pedir confirmación")
     p.set_defaults(func=cmd_remove)
 
@@ -338,6 +404,10 @@ def build_parser() -> argparse.ArgumentParser:
     c = csub.add_parser("scope", help="alcance de búsqueda por defecto en la interfaz")
     c.add_argument("scope", choices=list(config.SCOPES))
     c.set_defaults(func=cmd_config_scope)
+    c = csub.add_parser("games-dir", help="carpeta donde se instalan los juegos completos")
+    c.add_argument("path")
+    c.add_argument("--create", action="store_true", help="crear la carpeta si no existe, sin preguntar")
+    c.set_defaults(func=cmd_config_games_dir)
     c = csub.add_parser("detect", help="mostrar juegos encontrados en el equipo")
     c.set_defaults(func=cmd_config_detect)
     return parser
@@ -357,7 +427,7 @@ def main(argv: list[str] | None = None, client: GameBananaClient | None = None) 
             FnfModFetchApp(client, settings, override=override).run()
             return 0
         return args.func(args, client)
-    except (GameBananaError, installer.InstallError, ConfigError, CliError) as exc:
+    except (GameBananaError, installer.InstallError, ConfigError, CliError, archives.ArchiveError) as exc:
         print(f"\nError: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

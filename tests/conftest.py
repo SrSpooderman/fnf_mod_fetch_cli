@@ -8,7 +8,7 @@ import json
 import threading
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -47,7 +47,10 @@ class FakeGameBanana:
 
             def do_GET(self):
                 fake.requests.append(self.path)
-                route = fake.routes.get(urlparse(self.path).path)
+                url = urlparse(self.path)
+                route = fake.routes.get(url.path)
+                if callable(route):
+                    route = route({k: v[0] for k, v in parse_qs(url.query).items()})
                 status, body = 200, b""
                 if route is None:
                     status, body = 404, b"not found"
@@ -92,12 +95,9 @@ class FakeGameBanana:
             "_aFiles": entries,
         }
 
-    def set_search(self, records: list[tuple[int, str, int]], complete: bool = True) -> None:
-        """Same records for the all-FNF feed and the per-engine index.
-
-        Like the real API, results only carry the category name and URL.
-        """
-        data = {
+    @staticmethod
+    def _feed(records: list[tuple[int, str, int]], complete: bool = True) -> dict:
+        return {
             "_aMetadata": {"_bIsComplete": complete},
             "_aRecords": [
                 {
@@ -114,8 +114,26 @@ class FakeGameBanana:
                 for mod_id, name, category in records
             ],
         }
-        self.routes["/apiv11/Game/8694/Subfeed"] = data
-        self.routes["/apiv11/Mod/Index"] = data
+
+    def set_search(self, records: list[tuple[int, str, int]], complete: bool = True,
+                   legacy: list[tuple[int, str, int]] | None = None,
+                   games: list[tuple[int, str, int]] | None = None) -> None:
+        """Results for the all-FNF feed and the per-engine index.
+
+        Like the real API, results only carry the category name and URL. The
+        index answers the Legacy and Executables categories with ``legacy`` and
+        ``games`` (empty by default).
+        """
+        main = self._feed(records, complete)
+        legacy_feed = self._feed(legacy or [])
+        self.routes["/apiv11/Game/8694/Subfeed"] = main
+        games_feed = self._feed(games or [])
+
+        def index(q: dict) -> dict:
+            category = q.get("_aFilters[Generic_Category]")
+            return {str(LEGACY): legacy_feed, str(EXE): games_feed}.get(category, main)
+
+        self.routes["/apiv11/Mod/Index"] = index
 
 
 @pytest.fixture

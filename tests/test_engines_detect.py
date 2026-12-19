@@ -13,11 +13,20 @@ from fnf_mod_fetch.config import Game
     (99999, "Nueva categoría (Psych)", "psych"),
     (99999, "Algo (Base)", "vslice"),
     (None, "Codename Mod Folders", "codename"),
-    (43772, "_(DON'T UPLOAD) Legacy Categories (DON'T UPLOAD)_", None),
+    (43772, "_(DON'T UPLOAD) Legacy Categories (DON'T UPLOAD)_", "legacy"),
+    (7863, "Boyfriend", "legacy"),
+    (None, "_(DON'T UPLOAD) Legacy Categories (DON'T UPLOAD)_", "legacy"),
+    (3046, "Other/Misc", None),
     (None, None, None),
 ])
 def test_engine_for_category(cat_id, name, expected):
     assert engines.engine_for_category(cat_id, name) == expected
+
+
+def test_mentions_engine():
+    assert engines.mentions_engine("Skin [PSYCHE ENGINE]", "psych")
+    assert engines.mentions_engine("port V Slice", "vslice")
+    assert not engines.mentions_engine("Skin normal", "codename")
 
 
 def test_category_id_from_url():

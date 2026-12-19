@@ -19,7 +19,7 @@ from fnf_mod_fetch import config, detect, engines, installer
 from fnf_mod_fetch.config import ConfigError, Game, Settings
 from fnf_mod_fetch.gamebanana import GameBananaClient, GameBananaError, ModDetails, ModFile, ModSummary
 from fnf_mod_fetch.tui.dialogs import (ConfirmDialog, GameFormDialog, GamePickerDialog, InstallDialog,
-                                       MessageDialog, MissingDirDialog)
+                                       MessageDialog, MissingDirDialog, PathDialog)
 
 
 def human_size(n: float) -> str:
@@ -39,6 +39,10 @@ class ResultsList(OptionList):
 
 class InstalledList(OptionList):
     BINDINGS = [Binding("delete", "app.remove_selected", "Eliminar")]
+
+
+class FullGamesList(OptionList):
+    BINDINGS = [Binding("delete", "app.remove_full_game", "Eliminar juego")]
 
 
 class GamesList(OptionList):
@@ -73,6 +77,7 @@ class FnfModFetchApp(App):
         self.details_cache: dict[int, ModDetails] = {}
         self.current: ModDetails | None = None
         self.installed: set[int] = set()
+        self.installed_games: set[int] = set()
 
     @property
     def game(self) -> Game | None:
@@ -100,6 +105,9 @@ class FnfModFetchApp(App):
             with TabPane("Instalados", id="tab-installed"):
                 yield Label("", id="installed-info")
                 yield InstalledList(id="installed")
+            with TabPane("Juegos completos", id="tab-fullgames"):
+                yield Label("", id="fullgames-info")
+                yield FullGamesList(id="fullgames")
             with TabPane("Configuración", id="tab-config"):
                 yield Label("Juegos configurados (● = activo). Enter activa, e edita, Supr quita.", id="config-help")
                 yield GamesList(id="games")
@@ -109,6 +117,8 @@ class FnfModFetchApp(App):
                     yield Button("Activar", id="game-activate")
                     yield Button("Quitar", id="game-delete", variant="error")
                     yield Button("", id="scope-toggle")
+                    yield Button("Carpeta de juegos", id="games-dir")
+                yield Label("", id="games-dir-info")
                 yield Label("", id="config-file")
         yield Footer()
 
@@ -130,6 +140,7 @@ class FnfModFetchApp(App):
             self.sub_title = "sin juego configurado (pulsa c)"
         self._refresh_installed()
         self._refresh_games()
+        self._refresh_full_games()
 
     # ---------------------------------------------------------------- games and folders
     @work(thread=True, exclusive=True, group="detect")
@@ -269,6 +280,10 @@ class FnfModFetchApp(App):
         scope = "Búsqueda: motor del juego" if self.scope == "engine" else "Búsqueda: todo FNF"
         self.query_one("#scope-toggle", Button).label = scope
         self.query_one("#config-file", Label).update(f"Archivo: {config.config_path()}")
+        games_dir = self.settings.games_dir
+        self.query_one("#games-dir-info", Label).update(
+            f"Carpeta de juegos completos: {games_dir}" if games_dir
+            else f"Carpeta de juegos completos: sin configurar (se propondrá {config.default_games_dir(self.home)})")
 
     def _selected_game(self) -> Game | None:
         games = self.query_one("#games", GamesList)
@@ -309,6 +324,7 @@ class FnfModFetchApp(App):
             "game-edit": self.action_edit_game,
             "game-delete": self.action_delete_game,
             "scope-toggle": self.action_toggle_scope,
+            "games-dir": lambda: self.choose_games_dir(),
         }
         if event.button.id == "game-activate":
             game = self._selected_game()
@@ -352,7 +368,7 @@ class FnfModFetchApp(App):
 
     def _result_prompt(self, mod: ModSummary) -> Text:
         text = Text(mod.name)
-        if mod.id in self.installed:
+        if mod.id in self.installed or mod.id in self.installed_games:
             text.append("  ✓", style="bold green")
         tag = engines.tag(mod.engine)
         if mod.is_executable:
@@ -371,6 +387,10 @@ class FnfModFetchApp(App):
         self.query_one("#page-info", Label).update(nav if mods else "Sin resultados")
         if mods:
             results.highlighted = 0
+        else:
+            self.current = None
+            self.query_one("#detail", Static).update("Sin resultados. Prueba con otro texto o pulsa t para buscar en todo FNF.")
+            self.query_one("#files", OptionList).clear_options()
 
     def _refresh_result_marks(self) -> None:
         results = self.query_one("#results", ResultsList)
@@ -409,14 +429,19 @@ class FnfModFetchApp(App):
         text = Text()
         text.append(d.name + "\n", style="bold")
         engine = d.engine
-        kind = "Juego completo" if d.is_executable else (engines.label(engine) if engine else d.category)
+        kind = "Juego completo" if d.is_executable else (
+            engines.label(engine) if engine in engines.ENGINES else d.category or "Sin categoría")
         text.append(f"{d.author} · {kind} · {d.downloads} descargas · {d.likes} me gusta\n", style="dim")
         if d.is_executable:
-            text.append("Juego completo: no se instala como mod.\n", style="bold yellow")
+            text.append("Juego completo: Enter lo instala en la carpeta de juegos, fuera del juego activo.\n",
+                        style="bold yellow")
+        elif d.engine == engines.LEGACY:
+            text.append("Mod antiguo (Legacy): puede sustituir archivos del juego base en vez de ser una "
+                        "carpeta de mod. Si no aparece en el menú Mods, instálalo a mano.\n", style="yellow")
         elif self.game and installer.engine_mismatch(d, self.game.engine):
             text.append(f"Es para {engines.label(engine)}: puede no funcionar en {self.game.name}.\n",
                         style="bold magenta")
-        if d.id in self.installed:
+        if d.id in self.installed or d.id in self.installed_games:
             text.append("Instalado.\n", style="bold green")
         text.append(d.url + "\n\n", style="underline")
         text.append(d.description or "Sin descripción.")
@@ -465,44 +490,153 @@ class FnfModFetchApp(App):
 
     def start_install(self, details: ModDetails, file: ModFile) -> None:
         """Run the checks of the install flow, then the download dialog."""
+        reason = installer.format_reason(details, file)
+        if reason:
+            self.push_screen(MessageDialog("No se puede instalar", reason))
+            return
+        warning = installer.analysis_warning(file)
+        target = self.start_game_install if details.is_executable else self._start_mod_install
+        if warning:
+            self.push_screen(ConfirmDialog(f"{warning}\n¿Continuar?", "Continuar"),
+                             lambda ok: target(details, file) if ok else None)
+        else:
+            target(details, file)
+
+    def _start_mod_install(self, details: ModDetails, file: ModFile) -> None:
         game = self.game
         if game is None:
             self._open_game_form(None, detect.proposals(self.home), "Configura tu juego",
-                                 then=lambda _: self.start_install(details, file))
-            return
-        reason = installer.blocking_reason(details, file)
-        if reason:
-            self.push_screen(MessageDialog("No se puede instalar", reason))
+                                 then=lambda _: self._start_mod_install(details, file))
             return
         warning = installer.engine_mismatch(details, game.engine)
         if warning:
             def accepted(ok: bool | None) -> None:
                 if ok:
-                    self._check_game_dir(game, lambda g: self._confirm_overwrite(details, file, g))
+                    self._check_game_dir(game, lambda g: self._confirm_overwrite(details, file, g.mods_dir, False))
 
             self.push_screen(ConfirmDialog(f"{warning}\n¿Instalar igualmente?", "Instalar"), accepted)
         else:
-            self._check_game_dir(game, lambda g: self._confirm_overwrite(details, file, g))
+            self._check_game_dir(game, lambda g: self._confirm_overwrite(details, file, g.mods_dir, False))
 
-    def _confirm_overwrite(self, details: ModDetails, file: ModFile, game: Game) -> None:
-        target = game.mods_dir / installer.safe_folder_name(details.name)
+    # ---------------------------------------------------------------- full games
+    def start_game_install(self, details: ModDetails, file: ModFile) -> None:
+        """Full game (RF-20): make sure the games folder exists, then install."""
+        self.with_games_dir(lambda games_dir: self._confirm_overwrite(details, file, games_dir, True))
+
+    def with_games_dir(self, then: Callable[[Path], None]) -> None:
+        """Call ``then`` with an existing games folder, asking for it if needed."""
+        current = self.settings.games_dir
+        if current is None:
+            self.choose_games_dir(then, first_time=True)
+            return
+        self._ensure_dir(Game("juegos", "psych", current), lambda g: then(g.mods_dir),
+                         retry=lambda g: self.choose_games_dir(then))
+
+    def choose_games_dir(self, then: Callable[[Path], None] | None = None, first_time: bool = False) -> None:
+        value = self.settings.games_dir or config.default_games_dir(self.home)
+        text = ("Los juegos completos (por ejemplo Vs. Sonic.exe) se instalan aquí, cada uno en su carpeta."
+                if first_time else "Carpeta donde se instalan los juegos completos.")
+
+        def chosen(path: Path | None) -> None:
+            if path is None:
+                return
+
+            def ok(game: Game) -> None:
+                self.settings.games_dir = game.mods_dir.resolve()
+                config.save(self.settings)
+                self._refresh_games()
+                self._refresh_full_games()
+                self.notify(f"Carpeta de juegos: {self.settings.games_dir}")
+                if then:
+                    then(self.settings.games_dir)
+
+            self._ensure_dir(Game("juegos", "psych", path), ok, retry=lambda g: self.choose_games_dir(then))
+
+        self.push_screen(PathDialog("Carpeta de juegos completos", text, value), chosen)
+
+    def _refresh_full_games(self) -> None:
+        games_dir = self.settings.games_dir
+        exists = bool(games_dir and games_dir.is_dir())
+        items = installer.list_installed(games_dir) if exists else []
+        lst = self.query_one("#fullgames", FullGamesList)
+        lst.clear_options()
+        for item in items:
+            prompt = Text(item.folder)
+            if item.mod_id:
+                prompt.append(f"  GameBanana {item.mod_id}", style="dim")
+            lst.add_option(Option(prompt, id=item.folder))
+        if games_dir is None:
+            info = "Sin carpeta de juegos: se pedirá al instalar el primer juego completo ([EXE])."
+        elif not exists:
+            info = f"La carpeta {games_dir} no existe."
+        else:
+            info = f"{games_dir}\n" + ("Enter muestra cómo abrirlo, Supr lo elimina." if items
+                                      else "No hay juegos completos instalados.")
+        self.query_one("#fullgames-info", Label).update(info)
+        self.installed_games = {i.mod_id for i in items if i.mod_id is not None}
+
+    @on(OptionList.OptionSelected, "#fullgames")
+    def _full_game_selected(self, event: OptionList.OptionSelected) -> None:
+        folder = self.settings.games_dir / event.option.id
+        self.push_screen(MessageDialog(event.option.id,
+                                       installer.launch_help(folder, installer.find_executables(folder))))
+
+    def action_remove_full_game(self) -> None:
+        lst = self.query_one("#fullgames", FullGamesList)
+        games_dir = self.settings.games_dir
+        if lst.highlighted is None or games_dir is None:
+            return
+        folder = lst.get_option_at_index(lst.highlighted).id
+
+        def confirmed(ok: bool | None) -> None:
+            if not ok:
+                return
+            try:
+                installer.remove_mod(games_dir, folder)
+            except (installer.InstallError, OSError) as exc:
+                self.notify(str(exc), severity="error")
+            else:
+                self.notify(f"Eliminado {folder}")
+            self._refresh_full_games()
+            self._refresh_result_marks()
+
+        self.push_screen(ConfirmDialog(f"¿Eliminar el juego {folder}? Se borra su carpeta.", "Eliminar"),
+                         confirmed)
+
+    # ---------------------------------------------------------------- download
+    def _confirm_overwrite(self, details: ModDetails, file: ModFile, parent: Path, full_game: bool) -> None:
+        target = parent / installer.safe_folder_name(details.name)
         if target.exists():
             def confirmed(ok: bool | None) -> None:
                 if ok:
-                    self._run_install(details, file, game, overwrite=True)
+                    self._run_install(details, file, parent, full_game, overwrite=True)
 
-            self.push_screen(ConfirmDialog(f"Ya existe {target.name} en mods/. ¿Sobrescribirlo?",
+            self.push_screen(ConfirmDialog(f"Ya existe {target.name} en {parent}. ¿Sobrescribirlo?",
                                            "Sobrescribir"), confirmed)
         else:
-            self._run_install(details, file, game, overwrite=False)
+            self._run_install(details, file, parent, full_game, overwrite=False)
 
-    def _run_install(self, details: ModDetails, file: ModFile, game: Game, overwrite: bool) -> None:
+    def _run_install(self, details: ModDetails, file: ModFile, parent: Path, full_game: bool,
+                     overwrite: bool) -> None:
+        install = installer.install_game if full_game else installer.install_mod
+
+        def job(progress, cancelled) -> Path:
+            return install(details, file, parent, overwrite=overwrite, progress=progress, cancelled=cancelled)
+
         def done(path: Path | None) -> None:
-            if path is not None:
-                self.notify(f"Instalado en {path.name}. Actívalo en el menú Mods del juego.")
             self._refresh_installed()
+            self._refresh_full_games()
+            self._refresh_result_marks()
+            if path is None:
+                return
+            if full_game:
+                self.push_screen(MessageDialog("Juego instalado",
+                                               installer.launch_help(path, installer.find_executables(path))))
+            else:
+                self.notify(f"Instalado en {path.name}. Actívalo en el menú Mods del juego.")
 
-        self.push_screen(InstallDialog(details, file, game.mods_dir, overwrite), done)
+        title = f"{'Juego completo' if full_game else 'Instalando'}: {details.name}"
+        self.push_screen(InstallDialog(title, file.name, file.size, job), done)
 
     def action_open_page(self) -> None:
         if self.current is not None:

@@ -1,6 +1,6 @@
 # Diseño — fnf-mod-fetch
 
-> Versión 0.2.0. Ver `requisitos.md`, apartado Versiones.
+> Versión 0.3.0. Ver `requisitos.md`, apartado Versiones.
 
 ## Estructura
 
@@ -11,7 +11,8 @@ fnf-mod-fetch/
 │   ├── cli.py          # argparse: sin subórdenes abre la interfaz; con ellas, modo script
 │   ├── tui/            # interfaz Textual (app, pantallas, diálogos, estilos .tcss)
 │   ├── gamebanana.py   # cliente de la API (urllib)
-│   ├── installer.py    # descarga, MD5, extracción y normalización de carpetas
+│   ├── installer.py    # descarga, MD5, instalación de mods y juegos completos
+│   ├── archives.py     # extracción segura de .zip, .rar y .7z
 │   ├── config.py       # juegos configurados, lectura/escritura de config.toml
 │   ├── detect.py       # detección de juegos instalados (valores predefinidos)
 │   └── engines.py      # tabla de motores y categorías de GameBanana
@@ -228,6 +229,105 @@ flowchart TD
 El nombre de la carpeta sale del nombre del mod, limpio de caracteres no
 válidos. Se quitan carpetas envoltorio (una única carpeta que no es de
 contenido, ignorando archivos de texto sueltos, que se conservan).
+
+## Mods de la categoría Legacy (RF-19)
+
+GameBanana guarda en «Legacy» (ID 43772, unos 53.000 mods) lo subido antes de
+separar los motores. No indica el motor, pero muchos lo dicen en el nombre
+(por ejemplo, 1.172 contienen «Psych»). Cada motor tiene palabras clave en
+`engines.py`: `psych`; `v-slice`, `vslice`; `codename`.
+
+Búsqueda por motor, página N:
+
+1. Categoría del motor, página N (como en 0.2.0).
+2. Legacy, página N:
+   - Sin texto: `Generic_Name=contains,<palabra clave>`.
+   - Con texto: `Generic_Name=contains,<texto>` y se quedan solo los que
+     contienen una palabra clave en el nombre. La API solo admite un filtro de
+     nombre por petición, así que el filtro por motor se aplica aquí.
+3. Juegos completos (categoría Executables, ID 3827) con el mismo texto,
+   página N: funcionan solos, sea cual sea el motor (RF-20).
+4. Se muestran los del motor, después los juegos completos (`[EXE]`) y por
+   último los de Legacy (`[Legacy]`), sin repetidos. Hay más páginas si
+   cualquiera de las fuentes las tiene. Son tres peticiones por página.
+
+Los IDs de Legacy y sus subcategorías están en `engines.py`; en «todo FNF»
+también se marcan `[Legacy]`. Instalar uno no pide confirmación de motor, pero
+su ficha avisa: «Mod antiguo: puede sustituir archivos del juego base en vez
+de ser una carpeta de mod; si no aparece en el menú Mods, instálalo a mano».
+
+## Juegos completos (RF-20 a RF-25)
+
+Los mods de la categoría Executables (por ejemplo Vs. Sonic.exe) son juegos
+enteros. Se instalan en la **carpeta de juegos**, por defecto `~/Games/FNF`,
+en `config.toml`:
+
+```toml
+games_dir = "/home/usuario/Games/FNF"
+```
+
+Si la clave no existe, la primera instalación de un juego completo muestra un
+formulario con `~/Games/FNF` propuesto; luego el aviso de carpeta inexistente
+de RF-16 si hace falta. Se edita desde Configuración o con
+`fnf-mod-fetch config games-dir RUTA [--create]`.
+
+```mermaid
+flowchart TD
+    A[Instalar mod Executables] --> B{Carpeta de juegos configurada?}
+    B -- No --> C[Formulario con ~/Games/FNF] --> D
+    B -- Sí --> D{Existe?}
+    D -- No --> E[Crear, elegir otra o cancelar]
+    D -- Sí --> F{Varios archivos?}
+    E --> F
+    F -- Sí --> G[Elegir archivo, con su descripción]
+    F -- No --> H{Análisis distinto de ok?}
+    G --> H
+    H -- Sí --> I[Confirmar]
+    H -- No --> J[Descargar y verificar MD5]
+    I --> J
+    J --> K[Extraer en carpeta de juegos/nombre]
+    K --> L[Buscar ejecutables, chmod +x a los de Linux]
+    L --> M[Mostrar cómo abrirlo]
+```
+
+- La extracción usa las mismas comprobaciones de seguridad que los mods
+  (rutas, enlaces) y quita carpetas envoltorio, pero no rechaza `.exe`.
+- Ejecutables: `.exe` (Windows), y ELF de Linux detectados por su cabecera, o
+  `.x86_64`/`.AppImage`. Los de Linux reciben `chmod +x`.
+- Mensaje final para `.exe`: ruta del ejecutable y pasos para Steam («Añadir
+  un juego que no es de Steam» y activar Proton en Propiedades →
+  Compatibilidad) o Lutris. No se toca `shortcuts.vdf` ni la configuración de
+  Steam.
+- `.fnf-mod-fetch.json` en la carpeta del juego, igual que en los mods.
+
+**Interfaz:** nueva pestaña **Juegos completos**, con la lista de la carpeta de
+juegos (Supr elimina con confirmación; Enter muestra los ejecutables y los
+pasos). En la búsqueda, `[EXE]` se mantiene; Enter sobre un `[EXE]` sigue el
+flujo de arriba en lugar de mostrar el aviso de 0.2.0.
+
+**Línea de órdenes:** `install` detecta la categoría y usa la carpeta de juegos;
+`list --games` y `remove --games NOMBRE`; `config games-dir RUTA [--create]`.
+
+## Archivos .rar y .7z (RF-26)
+
+`archives.py` elige herramienta según el formato, por este orden:
+
+| Formato | Orden |
+|---------|-------|
+| `.rar` | `unrar`, `unar`, `7zz`, `7z`, `7za`, `bsdtar` |
+| `.7z` | `7zz`, `7z`, `7za`, `unar`, `bsdtar` |
+
+Para `.rar` van primero `unrar` y `unar` porque algunas compilaciones de 7-Zip
+no abren RAR (comprobado con el paquete `7zip` de Fedora y un RAR5 real). Con
+cada herramienta se lista primero el contenido para validar las rutas (mismas
+reglas que con zip) y después se extrae. Si una herramienta no puede leer el
+archivo, se borra lo que haya extraído y se prueba la siguiente; un nombre
+peligroso detiene la extracción sin probar más. Tras extraer se revisa el
+árbol: ningún enlace simbólico ni nada fuera de la carpeta.
+
+Que haya herramienta se comprueba **antes de descargar** (`can_extract`). Sin
+herramienta: mensaje con el paquete a instalar (`unrar` o `unar` para RAR;
+`7zip`, `p7zip` o `unar` para 7z) y no se descarga nada.
 
 ## Distribución (RNF-09, RNF-10)
 
