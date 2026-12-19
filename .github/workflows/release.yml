@@ -1,0 +1,36 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Comprobar que la etiqueta coincide con la versión
+        run: |
+          version=$(uv run --frozen python -c "import fnf_mod_fetch; print(fnf_mod_fetch.__version__)")
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "Etiqueta $GITHUB_REF_NAME != v$version"; exit 1; }
+
+      - run: uv sync --frozen --python 3.12
+      - run: uv run --frozen pytest -q
+      - run: ./scripts/build.sh
+
+      - name: Probar el .pyz con Python 3.10 sin dependencias
+        run: docker run --rm -v "$PWD/dist:/d:ro" python:3.10-slim python3 /d/fnf-mod-fetch.pyz --version
+      - name: Probar el binario en un sistema sin Python
+        run: docker run --rm -v "$PWD/dist:/d:ro" debian:12-slim /d/fnf-mod-fetch --version
+
+      - name: Publicar release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
+            dist/fnf-mod-fetch dist/fnf-mod-fetch.pyz dist/SHA256SUMS

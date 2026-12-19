@@ -1,0 +1,125 @@
+"""Shared fixtures: a local HTTP server that imitates the GameBanana API."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import threading
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+import pytest
+
+from fnf_mod_fetch.gamebanana import GameBananaClient
+
+
+def make_zip(files: dict[str, bytes | str]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+class FakeGameBanana:
+    """Routes keyed by URL path. Values are bytes, dicts (JSON) or (status, bytes)."""
+
+    def __init__(self) -> None:
+        self.routes: dict[str, object] = {}
+        self.requests: list[str] = []
+        handler = self._handler()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def _handler(self):
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):  # keep test output clean
+                pass
+
+            def do_GET(self):
+                fake.requests.append(self.path)
+                route = fake.routes.get(urlparse(self.path).path)
+                status, body = 200, b""
+                if route is None:
+                    status, body = 404, b"not found"
+                elif isinstance(route, tuple):
+                    status, body = route
+                elif isinstance(route, (dict, list)):
+                    body = json.dumps(route).encode()
+                else:
+                    body = route
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        return Handler
+
+    def add_mod(self, mod_id: int, name: str, files: dict[str, bytes], category: str = "Mod Folders",
+                bad_md5: bool = False) -> None:
+        """Register ProfilePage plus download routes for a mod."""
+        entries = []
+        for i, (fname, content) in enumerate(files.items()):
+            file_id = mod_id * 10 + i
+            self.routes[f"/dl/{file_id}"] = content
+            entries.append({
+                "_idRow": file_id,
+                "_sFile": fname,
+                "_nFilesize": len(content),
+                "_sDownloadUrl": f"{self.url}/dl/{file_id}",
+                "_sMd5Checksum": "0" * 32 if bad_md5 else hashlib.md5(content).hexdigest(),
+                "_sAnalysisResult": "ok",
+                "_sDescription": f"archivo {i + 1}",
+            })
+        self.routes[f"/apiv11/Mod/{mod_id}/ProfilePage"] = {
+            "_idRow": mod_id,
+            "_sName": name,
+            "_aSubmitter": {"_sName": "autor"},
+            "_aCategory": {"_sName": category},
+            "_sProfileUrl": f"https://gamebanana.com/mods/{mod_id}",
+            "_sText": "<p>Un mod de <b>prueba</b></p>",
+            "_nDownloadCount": 5,
+            "_nLikeCount": 1,
+            "_aFiles": entries,
+        }
+
+    def set_search(self, records: list[tuple[int, str, str]], complete: bool = True) -> None:
+        self.routes["/apiv11/Game/8694/Subfeed"] = {
+            "_aMetadata": {"_bIsComplete": complete},
+            "_aRecords": [
+                {
+                    "_idRow": mod_id,
+                    "_sModelName": "Mod",
+                    "_sName": name,
+                    "_aSubmitter": {"_sName": "autor"},
+                    "_aRootCategory": {"_sName": category},
+                    "_sProfileUrl": f"https://gamebanana.com/mods/{mod_id}",
+                    "_bHasFiles": True,
+                }
+                for mod_id, name, category in records
+            ],
+        }
+
+
+@pytest.fixture
+def fake_gb():
+    fake = FakeGameBanana()
+    yield fake
+    fake.server.shutdown()
+
+
+@pytest.fixture
+def client(fake_gb) -> GameBananaClient:
+    return GameBananaClient(base_url=fake_gb.url, timeout=5)
+
+
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path, monkeypatch):
+    """Never read or write the real user config during tests."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("FNF_MODS_DIR", raising=False)

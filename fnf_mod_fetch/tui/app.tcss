@@ -1,0 +1,95 @@
+#query {
+    margin: 0 1;
+}
+
+#main {
+    height: 1fr;
+}
+
+#left {
+    width: 1fr;
+    min-width: 30;
+}
+
+#right {
+    width: 1fr;
+    border-left: solid $panel;
+    padding: 0 1;
+}
+
+#results {
+    height: 1fr;
+    border: none;
+}
+
+#page-info {
+    width: 100%;
+    content-align: center middle;
+    color: $text-muted;
+}
+
+#detail-scroll {
+    height: 2fr;
+}
+
+#files {
+    height: 1fr;
+    min-height: 4;
+    border: none;
+}
+
+.section {
+    text-style: bold;
+    color: $accent;
+    margin-top: 1;
+}
+
+#installed-info {
+    margin: 0 1;
+    color: $text-muted;
+}
+
+#installed {
+    height: 1fr;
+    border: none;
+}
+
+ModalScreen {
+    align: center middle;
+}
+
+.dialog {
+    width: 70;
+    max-width: 90%;
+    height: auto;
+    padding: 1 2;
+    border: thick $accent;
+    background: $surface;
+}
+
+.dialog-title {
+    text-style: bold;
+    margin-bottom: 1;
+}
+
+.dialog-text {
+    width: 100%;
+    margin-bottom: 1;
+}
+
+.dialog-error {
+    color: $error;
+}
+
+.dialog-buttons {
+    height: auto;
+    align-horizontal: right;
+}
+
+.dialog-buttons Button {
+    margin-left: 1;
+}
+
+#bar {
+    margin-bottom: 1;
+}
