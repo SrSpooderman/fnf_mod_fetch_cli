@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from textual.widgets import Input, Label, OptionList, Static
+from textual.widgets import Input, Label, OptionList, Select, Static
 
 from fnf_mod_fetch import config
-from fnf_mod_fetch.tui.app import FnfModFetchApp, InstalledList, ResultsList
-from fnf_mod_fetch.tui.dialogs import ConfirmDialog, InstallDialog, MessageDialog, ModsDirDialog
-from tests.conftest import make_zip
+from fnf_mod_fetch.config import Game, Settings
+from fnf_mod_fetch.tui.app import FnfModFetchApp, GamesList, InstalledList, ResultsList
+from fnf_mod_fetch.tui.dialogs import (ConfirmDialog, GameFormDialog, GamePickerDialog, InstallDialog,
+                                       MessageDialog, MissingDirDialog)
+from tests.conftest import EXE, PSYCH, VSLICE, make_zip
 
-SIZE = (120, 40)
+SIZE = (130, 45)
 
 
 async def wait_for(pilot, condition, tries=100):
@@ -20,109 +22,163 @@ async def wait_for(pilot, condition, tries=100):
     raise AssertionError("la condición no se cumplió a tiempo")
 
 
+def settings_for(*games: Game, active: str | None = None) -> Settings:
+    s = Settings()
+    for g in games:
+        s.upsert(g)
+    if active:
+        s.active = active
+    config.save(s)
+    return s
+
+
 def setup_mods(fake_gb):
-    fake_gb.set_search([(1, "Mod Uno", "Mod Folders"), (2, "Juego Dos", "Executables"), (3, "Mod Tres", "Mod Folders")], complete=False)
+    fake_gb.set_search([(1, "Mod Uno", PSYCH), (2, "Juego Dos", EXE), (3, "Mod Tres", PSYCH),
+                        (4, "Mod Vslice", VSLICE)], complete=False)
     fake_gb.add_mod(1, "Mod Uno", {"uno.zip": make_zip({"Uno/data/x.json": "1"})})
-    fake_gb.add_mod(2, "Juego Dos", {"juego.zip": b"x"}, category="Executables")
+    fake_gb.add_mod(2, "Juego Dos", {"juego.zip": b"x"}, category=EXE)
     fake_gb.add_mod(3, "Mod Tres", {"a.zip": make_zip({"data/a": "1"}), "b.zip": make_zip({"data/b": "1"})})
+    fake_gb.add_mod(4, "Mod Vslice", {"v.zip": make_zip({"data/v": "1"})}, category=VSLICE)
 
 
-def result_prompts(app):
-    results = app.query_one("#results", ResultsList)
-    return [str(results.get_option_at_index(i).prompt) for i in range(results.option_count)]
+def psych_app(client, mods_dir, **kw):
+    return FnfModFetchApp(client, settings_for(Game("Psych", "psych", mods_dir)), **kw)
 
 
-async def test_search_shows_results_and_details(fake_gb, client, tmp_path):
+def results(app):
+    return app.query_one("#results", ResultsList)
+
+
+def prompts(app):
+    r = results(app)
+    return [str(r.get_option_at_index(i).prompt) for i in range(r.option_count)]
+
+
+async def ready(pilot, app, count=4):
+    await wait_for(pilot, lambda: results(app).option_count == count)
+    results(app).focus()
+
+
+# ------------------------------------------------------------------ search
+async def test_search_by_engine_and_toggle_scope(fake_gb, client, mods_dir):
     setup_mods(fake_gb)
-    app = FnfModFetchApp(client, tmp_path)
+    app = psych_app(client, mods_dir)
     async with app.run_test(size=SIZE) as pilot:
-        await wait_for(pilot, lambda: app.query_one("#results", ResultsList).option_count == 3)
-        assert "[EXE]" in result_prompts(app)[1]
+        await ready(pilot, app)
+        assert any("/Mod/Index" in r for r in fake_gb.requests) and "Psych" in app.sub_title
+        assert "[EXE]" in prompts(app)[1] and "[V-Slice]" in prompts(app)[3]
         await wait_for(pilot, lambda: "Mod Uno" in str(app.query_one("#detail", Static).render()))
-        assert app.query_one("#files", OptionList).option_count == 1
-
-        await pilot.press("slash")
-        await pilot.press(*"sonic", "enter")
+        await pilot.press("t")
+        await wait_for(pilot, lambda: any("/Subfeed" in r for r in fake_gb.requests))
+        assert "todo FNF" in app.sub_title and config.load().scope == "all"
+        await pilot.press("slash", *"sonic", "enter")
         await wait_for(pilot, lambda: any("_sName=sonic" in r for r in fake_gb.requests))
-        assert app.query_one("#query", Input).value == "sonic"
 
 
-async def test_typing_q_in_search_does_not_quit(fake_gb, client, tmp_path):
+async def test_typing_letters_in_search_does_not_trigger_shortcuts(fake_gb, client, mods_dir):
     setup_mods(fake_gb)
-    app = FnfModFetchApp(client, tmp_path)
+    app = psych_app(client, mods_dir)
     async with app.run_test(size=SIZE) as pilot:
-        await pilot.press("slash", "q")
+        await pilot.press("slash", "q", "t", "g", "c")
         await pilot.pause()
-        assert app.is_running and app.query_one("#query", Input).value == "q"
+        assert app.is_running and app.query_one("#query", Input).value == "qtgc"
+        assert app.scope == "engine"
 
 
-async def test_next_page_with_right_arrow(fake_gb, client, tmp_path):
+async def test_next_page_with_right_arrow(fake_gb, client, mods_dir):
     setup_mods(fake_gb)
-    app = FnfModFetchApp(client, tmp_path)
+    app = psych_app(client, mods_dir)
     async with app.run_test(size=SIZE) as pilot:
-        await wait_for(pilot, lambda: app.query_one("#results", ResultsList).option_count == 3)
-        app.query_one("#results", ResultsList).focus()
+        await ready(pilot, app)
         await pilot.press("right")
         await wait_for(pilot, lambda: app.page == 2 and any("_nPage=2" in r for r in fake_gb.requests))
         await wait_for(pilot, lambda: "Página 2" in str(app.query_one("#page-info", Label).render()))
 
 
-async def test_enter_installs_and_marks_result(fake_gb, client, tmp_path):
+# ------------------------------------------------------------------ install
+async def test_enter_installs_and_marks_result(fake_gb, client, mods_dir):
     setup_mods(fake_gb)
-    app = FnfModFetchApp(client, tmp_path)
+    app = psych_app(client, mods_dir)
     async with app.run_test(size=SIZE) as pilot:
-        await wait_for(pilot, lambda: app.query_one("#results", ResultsList).option_count == 3)
-        app.query_one("#results", ResultsList).focus()
+        await ready(pilot, app)
         await pilot.press("enter")
-        await wait_for(pilot, lambda: (tmp_path / "Mod Uno" / "data" / "x.json").exists())
+        await wait_for(pilot, lambda: (mods_dir / "Mod Uno" / "data" / "x.json").exists())
         await wait_for(pilot, lambda: not isinstance(app.screen, InstallDialog))
-        assert "✓" in result_prompts(app)[0]
+        assert "✓" in prompts(app)[0]
         assert app.query_one("#installed", InstalledList).option_count == 1
 
 
-async def test_executable_shows_warning(fake_gb, client, tmp_path):
+async def test_executable_shows_warning(fake_gb, client, mods_dir):
     setup_mods(fake_gb)
-    app = FnfModFetchApp(client, tmp_path)
+    app = psych_app(client, mods_dir)
     async with app.run_test(size=SIZE) as pilot:
-        await wait_for(pilot, lambda: app.query_one("#results", ResultsList).option_count == 3)
-        app.query_one("#results", ResultsList).focus()
+        await ready(pilot, app)
         await pilot.press("down", "enter")
         await wait_for(pilot, lambda: isinstance(app.screen, MessageDialog))
         await pilot.press("escape")
-        assert not (tmp_path / "Juego Dos").exists()
+        assert not (mods_dir / "Juego Dos").exists()
 
 
-async def test_several_files_focus_file_list(fake_gb, client, tmp_path):
+async def test_other_engine_asks_and_can_install(fake_gb, client, mods_dir):
     setup_mods(fake_gb)
-    app = FnfModFetchApp(client, tmp_path)
+    app = psych_app(client, mods_dir)
     async with app.run_test(size=SIZE) as pilot:
-        await wait_for(pilot, lambda: app.query_one("#results", ResultsList).option_count == 3)
-        app.query_one("#results", ResultsList).focus()
+        await ready(pilot, app)
+        await pilot.press("down", "down", "down", "enter")
+        await wait_for(pilot, lambda: isinstance(app.screen, ConfirmDialog))
+        assert "V-Slice" in app.screen.text
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not (mods_dir / "Mod Vslice").exists()
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: isinstance(app.screen, ConfirmDialog))
+        await pilot.click("#yes")
+        await wait_for(pilot, lambda: (mods_dir / "Mod Vslice" / "data" / "v").exists())
+
+
+async def test_several_files_focus_file_list(fake_gb, client, mods_dir):
+    setup_mods(fake_gb)
+    app = psych_app(client, mods_dir)
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(pilot, app)
         await pilot.press("down", "down", "enter")
         await wait_for(pilot, lambda: app.focused is app.query_one("#files", OptionList))
         await pilot.press("down", "enter")
-        await wait_for(pilot, lambda: (tmp_path / "Mod Tres" / "data" / "b").exists())
+        await wait_for(pilot, lambda: (mods_dir / "Mod Tres" / "data" / "b").exists())
 
 
-async def test_overwrite_asks_and_cancel_keeps_old(fake_gb, client, tmp_path):
+async def test_overwrite_asks_and_cancel_keeps_old(fake_gb, client, mods_dir):
     setup_mods(fake_gb)
-    (tmp_path / "Mod Uno").mkdir()
-    (tmp_path / "Mod Uno" / "viejo").write_text("x")
-    app = FnfModFetchApp(client, tmp_path)
+    (mods_dir / "Mod Uno").mkdir()
+    (mods_dir / "Mod Uno" / "viejo").write_text("x")
+    app = psych_app(client, mods_dir)
     async with app.run_test(size=SIZE) as pilot:
-        await wait_for(pilot, lambda: app.query_one("#results", ResultsList).option_count == 3)
-        app.query_one("#results", ResultsList).focus()
+        await ready(pilot, app)
         await pilot.press("enter")
         await wait_for(pilot, lambda: isinstance(app.screen, ConfirmDialog))
         await pilot.press("escape")
         await pilot.pause()
-        assert (tmp_path / "Mod Uno" / "viejo").exists()
+        assert (mods_dir / "Mod Uno" / "viejo").exists()
 
 
-async def test_delete_from_installed_tab(fake_gb, client, tmp_path):
+async def test_install_error_is_shown_in_dialog(fake_gb, client, mods_dir):
     setup_mods(fake_gb)
-    (tmp_path / "Viejo Mod" / "data").mkdir(parents=True)
-    app = FnfModFetchApp(client, tmp_path)
+    fake_gb.add_mod(1, "Mod Uno", {"uno.zip": make_zip({"data/x": "1"})}, bad_md5=True)
+    app = psych_app(client, mods_dir)
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(pilot, app)
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: isinstance(app.screen, InstallDialog)
+                       and "MD5" in str(app.screen.query_one("#status", Label).render()))
+        await pilot.press("escape")
+        await wait_for(pilot, lambda: not isinstance(app.screen, InstallDialog))
+        assert not (mods_dir / "Mod Uno").exists()
+
+
+async def test_delete_from_installed_tab(fake_gb, client, mods_dir):
+    setup_mods(fake_gb)
+    (mods_dir / "Viejo Mod" / "data").mkdir(parents=True)
+    app = psych_app(client, mods_dir)
     async with app.run_test(size=SIZE) as pilot:
         app.query_one("#tabs").active = "tab-installed"
         installed = app.query_one("#installed", InstalledList)
@@ -132,36 +188,129 @@ async def test_delete_from_installed_tab(fake_gb, client, tmp_path):
         await pilot.press("delete")
         await wait_for(pilot, lambda: isinstance(app.screen, ConfirmDialog))
         await pilot.click("#yes")
-        await wait_for(pilot, lambda: not (tmp_path / "Viejo Mod").exists())
+        await wait_for(pilot, lambda: not (mods_dir / "Viejo Mod").exists())
         assert installed.option_count == 0
 
 
-async def test_first_run_asks_for_mods_dir_and_saves_it(fake_gb, client, tmp_path):
+# ------------------------------------------------------------------ first run and folders
+async def test_first_run_proposes_detected_game(fake_gb, client, tmp_path):
     setup_mods(fake_gb)
-    mods = tmp_path / "juego" / "mods"
-    mods.mkdir(parents=True)
-    app = FnfModFetchApp(client, None)
+    home = tmp_path / "home"
+    exe = home / "Games" / "po" / "PsychOnline"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("")
+    app = FnfModFetchApp(client, None, home=home)
     async with app.run_test(size=SIZE) as pilot:
-        await wait_for(pilot, lambda: isinstance(app.screen, ModsDirDialog))
-        await pilot.press(*"/no/existe", "enter")
-        await pilot.pause()
-        assert isinstance(app.screen, ModsDirDialog)
-        app.screen.query_one(Input).value = str(mods)
-        await pilot.press("enter")
-        await wait_for(pilot, lambda: app.mods_dir == mods.resolve())
-    assert config.resolve_mods_dir() == mods.resolve()
+        await wait_for(pilot, lambda: isinstance(app.screen, GameFormDialog))
+        form = app.screen
+        assert form.query_one("#name", Input).value == "PsychOnline"
+        assert form.query_one("#path", Input).value == str(home / "Games" / "po" / "mods")
+        assert config.load() is None  # nothing saved yet
+        await pilot.click("#save")
+        await wait_for(pilot, lambda: isinstance(app.screen, MissingDirDialog))
+        await pilot.click("#create")
+        await wait_for(pilot, lambda: (home / "Games" / "po" / "mods").is_dir())
+    saved = config.load()
+    assert saved.games == [Game("PsychOnline", "psych", home / "Games" / "po" / "mods")]
 
 
-async def test_install_error_is_shown_in_dialog(fake_gb, client, tmp_path):
+async def test_first_run_default_proposal_and_cancel(fake_gb, client, tmp_path):
     setup_mods(fake_gb)
-    fake_gb.add_mod(1, "Mod Uno", {"uno.zip": make_zip({"data/x": "1"})}, bad_md5=True)
-    app = FnfModFetchApp(client, tmp_path)
+    app = FnfModFetchApp(client, None, home=tmp_path / "vacio")
     async with app.run_test(size=SIZE) as pilot:
-        await wait_for(pilot, lambda: app.query_one("#results", ResultsList).option_count == 3)
-        app.query_one("#results", ResultsList).focus()
-        await pilot.press("enter")
-        await wait_for(pilot, lambda: isinstance(app.screen, InstallDialog)
-                       and "MD5" in str(app.screen.query_one("#status", Label).render()))
+        await wait_for(pilot, lambda: isinstance(app.screen, GameFormDialog))
+        assert app.screen.query_one("#path", Input).value == str(tmp_path / "vacio" / "Games" / "fnf" / "mods")
         await pilot.press("escape")
-        await wait_for(pilot, lambda: not isinstance(app.screen, InstallDialog))
-        assert not (tmp_path / "Mod Uno").exists()
+        await pilot.pause()
+        assert app.game is None and config.load() is None
+        assert "sin juego" in app.sub_title
+
+
+async def test_missing_folder_at_start_choose_other(fake_gb, client, tmp_path, mods_dir):
+    setup_mods(fake_gb)
+    app = FnfModFetchApp(client, settings_for(Game("Psych", "psych", tmp_path / "no-existe")))
+    async with app.run_test(size=SIZE) as pilot:
+        await wait_for(pilot, lambda: isinstance(app.screen, MissingDirDialog))
+        await pilot.click("#other")
+        await wait_for(pilot, lambda: isinstance(app.screen, GameFormDialog))
+        app.screen.query_one("#path", Input).value = str(mods_dir)
+        await pilot.click("#save")
+        await wait_for(pilot, lambda: app.game.mods_dir == mods_dir)
+    assert config.load().games[0].mods_dir == mods_dir
+    assert not (tmp_path / "no-existe").exists()
+
+
+async def test_missing_folder_cancel_creates_nothing(fake_gb, client, tmp_path):
+    setup_mods(fake_gb)
+    app = FnfModFetchApp(client, settings_for(Game("Psych", "psych", tmp_path / "no-existe")))
+    async with app.run_test(size=SIZE) as pilot:
+        await wait_for(pilot, lambda: isinstance(app.screen, MissingDirDialog))
+        await pilot.click("#cancel")
+        await pilot.pause()
+        assert not (tmp_path / "no-existe").exists()
+        assert "no existe" in str(app.query_one("#installed-info", Label).render())
+
+
+async def test_override_folder_is_not_saved(fake_gb, client, tmp_path, mods_dir):
+    setup_mods(fake_gb)
+    settings = settings_for(Game("Psych", "psych", tmp_path / "guardada"))
+    (tmp_path / "guardada").mkdir()
+    app = FnfModFetchApp(client, settings, override=Game("Psych", "psych", mods_dir))
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(pilot, app)
+        assert "temporal" in app.sub_title
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: (mods_dir / "Mod Uno").exists())
+    assert config.load().games[0].mods_dir == tmp_path / "guardada"
+
+
+# ------------------------------------------------------------------ configuration tab
+async def test_config_tab_add_and_switch_game(fake_gb, client, tmp_path, mods_dir):
+    setup_mods(fake_gb)
+    other = tmp_path / "oficial"
+    other.mkdir()
+    app = psych_app(client, mods_dir)
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(pilot, app)
+        await pilot.press("c")
+        games = app.query_one("#games", GamesList)
+        assert games.option_count == 1
+        await pilot.click("#game-add")
+        await wait_for(pilot, lambda: isinstance(app.screen, GameFormDialog))
+        form = app.screen
+        form.query_one("#name", Input).value = "Oficial"
+        form.query_one("#engine", Select).value = "vslice"
+        form.query_one("#path", Input).value = str(other)
+        await pilot.click("#save")
+        await wait_for(pilot, lambda: games.option_count == 2)
+        assert app.game.name == "Psych"  # adding does not change the active game
+
+        await pilot.press("g")
+        await wait_for(pilot, lambda: isinstance(app.screen, GamePickerDialog))
+        await pilot.press("down", "enter")
+        await wait_for(pilot, lambda: app.game.name == "Oficial")
+        await wait_for(pilot, lambda: any("29202" in r for r in fake_gb.requests))
+    assert config.load().active == "Oficial"
+
+
+async def test_config_tab_rejects_duplicate_name_and_removes_game(fake_gb, client, tmp_path, mods_dir):
+    setup_mods(fake_gb)
+    app = FnfModFetchApp(client, settings_for(Game("A", "psych", mods_dir), Game("B", "codename", mods_dir)))
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.press("c")
+        await pilot.click("#game-add")
+        await wait_for(pilot, lambda: isinstance(app.screen, GameFormDialog))
+        app.screen.query_one("#name", Input).value = "A"
+        app.screen.query_one("#path", Input).value = str(mods_dir)
+        await pilot.click("#save")
+        await pilot.pause()
+        assert "Ya hay" in str(app.screen.query_one("#error", Label).render())
+        await pilot.press("escape")
+        games = app.query_one("#games", GamesList)
+        games.focus()
+        games.highlighted = 1
+        await pilot.press("delete")
+        await wait_for(pilot, lambda: isinstance(app.screen, ConfirmDialog))
+        await pilot.click("#yes")
+        await wait_for(pilot, lambda: games.option_count == 1)
+    assert [g.name for g in config.load().games] == ["A"] and mods_dir.is_dir()

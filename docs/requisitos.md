@@ -9,8 +9,8 @@ un juego: Psych Engine (y Psych Online), V-Slice (FNF oficial) o Codename Engine
 - **0.1.0**: RF-01 a RF-14 y RNF-01 a RNF-10, solo para Psych Engine. RF-09
   limitado a una carpeta de mods (`--mods-dir`, `FNF_MODS_DIR` o `mods_dir` en
   `config.toml`).
-- **0.2.0** (en desarrollo): varios motores, RF-09 con varios juegos y
-  RF-15 a RF-18.
+- **0.2.0**: varios motores (Psych, V-Slice, Codename), RF-09 con varios
+  juegos y RF-15 a RF-18.
 
 ## Contexto
 

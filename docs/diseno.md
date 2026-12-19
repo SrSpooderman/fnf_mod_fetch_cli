@@ -1,9 +1,6 @@
 # Diseño — fnf-mod-fetch
 
-> Este documento describe la versión 0.2.0, en desarrollo. Lo que la 0.1.0 no
-> implementa todavía: los apartados Motores y Configuración (varios juegos,
-> detección, carpeta inexistente), la pestaña Configuración, `--game`, `--all`
-> y las órdenes `config`. Ver `requisitos.md`, apartado Versiones.
+> Versión 0.2.0. Ver `requisitos.md`, apartado Versiones.
 
 ## Estructura
 
@@ -103,11 +100,17 @@ NOMBRE`, `--mods-dir RUTA` y `--all` (buscar en todo FNF).
 | `codename` | Codename Mod Folders | 34764 | `[Codename]` |
 | — | Executables | 3827 | `[EXE]` |
 
-Los tres motores instalan igual: `mods/<NombreDelMod>/`. Solo cambian los
-archivos que identifican la raíz del mod al quitar carpetas sobrantes:
-`pack.json` (Psych), `_polymod_meta.json` (V-Slice) y las carpetas de contenido
-comunes (`data`, `songs`, `images`…). La tabla de motores vive en un único
-módulo (`engines.py`), de modo que añadir otro motor es añadir una entrada.
+Los tres motores instalan igual: `mods/<NombreDelMod>/`, con la misma regla
+para quitar carpetas sobrantes (ver Flujo de instalación). Los archivos de
+metadatos de cada motor (`pack.json`, `_polymod_meta.json`) no son
+documentación, así que su presencia detiene el aplanado de forma natural. La
+tabla de motores vive en un único módulo (`engines.py`), de modo que añadir otro
+motor es añadir una entrada.
+
+Los resultados de búsqueda solo traen la subcategoría más profunda del mod
+(por ejemplo «Psych Online Skins»). `engines.py` guarda los IDs de todas las
+subcategorías de cada motor y, para las que se creen más adelante, reconoce el
+sufijo del nombre: «(Psych)», «(Base)» o «(Codename)».
 
 Alcance de búsqueda, que se alterna con la tecla `t`:
 

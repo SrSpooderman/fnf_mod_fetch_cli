@@ -12,11 +12,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fnf_mod_fetch import __version__
+from fnf_mod_fetch.engines import ENGINES, EXECUTABLES, category_id_from_url, engine_for_category
 
 BASE_URL = "https://gamebanana.com"
 FNF_GAME_ID = 8694
-EXECUTABLE_CATEGORY = "Executables"
-USER_AGENT = f"fnf-mod-fetch/{__version__} (+https://github.com/SrSpooderman/fnf-mod-fetch)"
+PER_PAGE = 15
+USER_AGENT = f"fnf-mod-fetch/{__version__} (+https://github.com/SrSpooderman/fnf_mod_fetch_cli)"
 TIMEOUT = 20
 
 
@@ -32,10 +33,16 @@ class ModSummary:
     category: str
     url: str
     has_files: bool = True
+    category_id: int | None = None
+
+    @property
+    def engine(self) -> str | None:
+        """Engine key, ``"exe"`` for full games, or None if unknown."""
+        return engine_for_category(self.category_id, self.category)
 
     @property
     def is_executable(self) -> bool:
-        return self.category == EXECUTABLE_CATEGORY
+        return self.engine == EXECUTABLES
 
 
 @dataclass(frozen=True)
@@ -64,10 +71,16 @@ class ModDetails:
     downloads: int
     likes: int
     files: list[ModFile] = field(default_factory=list)
+    category_id: int | None = None
+
+    @property
+    def engine(self) -> str | None:
+        """Engine key, ``"exe"`` for full games, or None if unknown."""
+        return engine_for_category(self.category_id, self.category)
 
     @property
     def is_executable(self) -> bool:
-        return self.category == EXECUTABLE_CATEGORY
+        return self.engine == EXECUTABLES
 
 
 def _html_to_text(markup: str, limit: int = 1500) -> str:
@@ -103,30 +116,46 @@ class GameBananaClient:
             raise GameBananaError(data.get("_sErrorMessage") or data["_sErrorCode"])
         return data
 
-    def search(self, query: str = "", page: int = 1) -> tuple[list[ModSummary], bool]:
+    def search(self, query: str = "", page: int = 1, engine: str | None = None) -> tuple[list[ModSummary], bool]:
         """Search FNF mods. Returns the results and whether more pages exist.
 
-        An empty query lists the most recent mods.
+        With ``engine`` only mods of that engine's GameBanana category are
+        returned; without it, all FNF mods (including legacy ones). An empty
+        query lists the most recent mods.
         """
-        params: dict[str, Any] = {"_nPage": page, "_csvModelInclusions": "Mod"}
-        if query.strip():
-            params["_sName"] = query.strip()
-        data = self._get_json(f"/apiv11/Game/{FNF_GAME_ID}/Subfeed", params)
-        records = data.get("_aRecords") or []
-        mods = [
-            ModSummary(
-                id=int(r["_idRow"]),
-                name=r.get("_sName", "?"),
-                author=(r.get("_aSubmitter") or {}).get("_sName", "?"),
-                category=(r.get("_aRootCategory") or {}).get("_sName", ""),
-                url=r.get("_sProfileUrl", f"{BASE_URL}/mods/{r['_idRow']}"),
-                has_files=bool(r.get("_bHasFiles", True)),
-            )
-            for r in records
-            if r.get("_sModelName", "Mod") == "Mod"
-        ]
+        query = query.strip()
+        if engine is not None:
+            if engine not in ENGINES:
+                raise GameBananaError(f"Motor desconocido: {engine}")
+            params: dict[str, Any] = {
+                "_nPerpage": PER_PAGE, "_nPage": page, "_sSort": "Generic_Newest",
+                "_aFilters[Generic_Category]": ENGINES[engine].category_id,
+            }
+            if query:
+                params["_aFilters[Generic_Name]"] = f"contains,{query}"
+            data = self._get_json("/apiv11/Mod/Index", params)
+        else:
+            params = {"_nPage": page, "_csvModelInclusions": "Mod"}
+            if query:
+                params["_sName"] = query
+            data = self._get_json(f"/apiv11/Game/{FNF_GAME_ID}/Subfeed", params)
+        mods = [self._summary(r) for r in data.get("_aRecords") or [] if r.get("_sModelName", "Mod") == "Mod"]
         more = not (data.get("_aMetadata") or {}).get("_bIsComplete", True)
         return mods, more
+
+    @staticmethod
+    def _summary(r: dict) -> ModSummary:
+        # The deepest category identifies the engine; fall back to the root.
+        category = r.get("_aSubCategory") or r.get("_aRootCategory") or {}
+        return ModSummary(
+            id=int(r["_idRow"]),
+            name=r.get("_sName", "?"),
+            author=(r.get("_aSubmitter") or {}).get("_sName", "?"),
+            category=category.get("_sName", ""),
+            url=r.get("_sProfileUrl", f"{BASE_URL}/mods/{r['_idRow']}"),
+            has_files=bool(r.get("_bHasFiles", True)),
+            category_id=category.get("_idRow") or category_id_from_url(category.get("_sProfileUrl")),
+        )
 
     def details(self, mod_id: int) -> ModDetails:
         d = self._get_json(f"/apiv11/Mod/{int(mod_id)}/ProfilePage")
@@ -153,4 +182,5 @@ class GameBananaClient:
             downloads=int(d.get("_nDownloadCount") or 0),
             likes=int(d.get("_nLikeCount") or 0),
             files=files,
+            category_id=(d.get("_aCategory") or {}).get("_idRow"),
         )

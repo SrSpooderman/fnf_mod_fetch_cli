@@ -1,7 +1,7 @@
 [project]
 name = "fnf-mod-fetch"
 dynamic = ["version"]
-description = "Buscar, descargar e instalar mods de Friday Night Funkin' desde GameBanana en Psych Engine / Psych Online."
+description = "Buscar, descargar e instalar mods de Friday Night Funkin' desde GameBanana para Psych Engine, V-Slice y Codename Engine."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -15,7 +15,7 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/SrSpooderman/fnf-mod-fetch"
+Repository = "https://github.com/SrSpooderman/fnf_mod_fetch_cli"
 
 [project.scripts]
 fnf-mod-fetch = "fnf_mod_fetch.cli:main"

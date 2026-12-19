@@ -14,6 +14,10 @@ import pytest
 
 from fnf_mod_fetch.gamebanana import GameBananaClient
 
+PSYCH, VSLICE, CODENAME, EXE, LEGACY = 28367, 29202, 34764, 3827, 43772
+CATEGORY_NAMES = {PSYCH: "Psych Mod Folders", VSLICE: "Base Game Mod Folders",
+                  CODENAME: "Codename Mod Folders", EXE: "Executables", LEGACY: "Legacy"}
+
 
 def make_zip(files: dict[str, bytes | str]) -> bytes:
     buffer = io.BytesIO()
@@ -60,7 +64,7 @@ class FakeGameBanana:
 
         return Handler
 
-    def add_mod(self, mod_id: int, name: str, files: dict[str, bytes], category: str = "Mod Folders",
+    def add_mod(self, mod_id: int, name: str, files: dict[str, bytes], category: int = PSYCH,
                 bad_md5: bool = False) -> None:
         """Register ProfilePage plus download routes for a mod."""
         entries = []
@@ -80,7 +84,7 @@ class FakeGameBanana:
             "_idRow": mod_id,
             "_sName": name,
             "_aSubmitter": {"_sName": "autor"},
-            "_aCategory": {"_sName": category},
+            "_aCategory": {"_idRow": category, "_sName": CATEGORY_NAMES.get(category, "Otra")},
             "_sProfileUrl": f"https://gamebanana.com/mods/{mod_id}",
             "_sText": "<p>Un mod de <b>prueba</b></p>",
             "_nDownloadCount": 5,
@@ -88,8 +92,12 @@ class FakeGameBanana:
             "_aFiles": entries,
         }
 
-    def set_search(self, records: list[tuple[int, str, str]], complete: bool = True) -> None:
-        self.routes["/apiv11/Game/8694/Subfeed"] = {
+    def set_search(self, records: list[tuple[int, str, int]], complete: bool = True) -> None:
+        """Same records for the all-FNF feed and the per-engine index.
+
+        Like the real API, results only carry the category name and URL.
+        """
+        data = {
             "_aMetadata": {"_bIsComplete": complete},
             "_aRecords": [
                 {
@@ -97,13 +105,17 @@ class FakeGameBanana:
                     "_sModelName": "Mod",
                     "_sName": name,
                     "_aSubmitter": {"_sName": "autor"},
-                    "_aRootCategory": {"_sName": category},
+                    "_aRootCategory": {"_sName": "Mod Folders"},
+                    "_aSubCategory": {"_sName": CATEGORY_NAMES.get(category, "Otra"),
+                                      "_sProfileUrl": f"https://gamebanana.com/mods/cats/{category}"},
                     "_sProfileUrl": f"https://gamebanana.com/mods/{mod_id}",
                     "_bHasFiles": True,
                 }
                 for mod_id, name, category in records
             ],
         }
+        self.routes["/apiv11/Game/8694/Subfeed"] = data
+        self.routes["/apiv11/Mod/Index"] = data
 
 
 @pytest.fixture
@@ -120,6 +132,14 @@ def client(fake_gb) -> GameBananaClient:
 
 @pytest.fixture(autouse=True)
 def isolated_config(tmp_path, monkeypatch):
-    """Never read or write the real user config during tests."""
+    """Never read or write the real user config or scan the real home."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("FNF_MODS_DIR", raising=False)
+
+
+@pytest.fixture
+def mods_dir(tmp_path):
+    path = tmp_path / "mods"
+    path.mkdir()
+    return path

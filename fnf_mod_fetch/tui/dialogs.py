@@ -10,10 +10,12 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, ProgressBar
+from textual.widgets import Button, Input, Label, OptionList, ProgressBar, Select
+from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
-from fnf_mod_fetch import installer
+from fnf_mod_fetch import engines, installer
+from fnf_mod_fetch.config import Game
 from fnf_mod_fetch.gamebanana import ModDetails, ModFile
 
 
@@ -61,39 +63,94 @@ class MessageDialog(ModalScreen[None]):
         self.dismiss()
 
 
-class ModsDirDialog(ModalScreen["Path | None"]):
-    """Ask for the ``mods/`` folder; dismisses with the path or None."""
+class MissingDirDialog(ModalScreen[str]):
+    """The mods folder does not exist: dismisses with create, other or cancel."""
 
-    BINDINGS = [Binding("escape", "dismiss(None)", "Cancelar")]
+    BINDINGS = [Binding("escape", "dismiss('cancel')", "Cancelar")]
 
-    def __init__(self, current: Path | None = None) -> None:
+    def __init__(self, path: Path, allow_other: bool = True) -> None:
         super().__init__()
-        self.current = current
+        self.path, self.allow_other = path, allow_other
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
-            yield Label("Carpeta de mods", classes="dialog-title")
-            yield Label(
-                "Ruta de la carpeta mods/ de Psych Engine o Psych Online "
-                "(la que está junto al ejecutable del juego).",
-                classes="dialog-text",
-            )
-            yield Input(str(self.current or ""), placeholder="/ruta/al/juego/mods", id="path")
+            yield Label("La carpeta de mods no existe", classes="dialog-title")
+            yield Label(str(self.path), classes="dialog-text")
+            yield Label("¿Quieres crearla o está en otro sitio?", classes="dialog-text")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Crear carpeta", id="create", variant="primary")
+                if self.allow_other:
+                    yield Button("Elegir otra ubicación", id="other")
+                yield Button("Cancelar", id="cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#create", Button).focus()
+
+    @on(Button.Pressed)
+    def _pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id or "cancel")
+
+
+class GameFormDialog(ModalScreen["Game | None"]):
+    """Add or edit a game. Dismisses with the Game (folder may not exist) or None.
+
+    ``proposals`` are detected games shown as suggestions that fill the form.
+    """
+
+    BINDINGS = [Binding("escape", "dismiss(None)", "Cancelar")]
+
+    def __init__(self, game: Game | None = None, proposals: list[Game] | None = None,
+                 taken_names: set[str] | None = None, title: str = "Juego") -> None:
+        super().__init__()
+        self.game = game
+        self.proposals = proposals or []
+        self.taken = (taken_names or set()) - ({game.name} if game else set())
+        self.title_text = title
+
+    def compose(self) -> ComposeResult:
+        game = self.game or (self.proposals[0] if self.proposals else None)
+        with Vertical(classes="dialog wide"):
+            yield Label(self.title_text, classes="dialog-title")
+            if self.proposals:
+                yield Label("Encontrados en el equipo (Enter para usar uno):", classes="dialog-text")
+                yield OptionList(*[Option(f"{g.name}  [{engines.label(g.engine)}]  {g.mods_dir}", id=str(i))
+                                   for i, g in enumerate(self.proposals)], id="proposals")
+            yield Label("Nombre")
+            yield Input(game.name if game else "", id="name")
+            yield Label("Motor")
+            yield Select([(e.label, e.key) for e in engines.ENGINES.values()],
+                         value=game.engine if game else engines.DEFAULT_ENGINE, allow_blank=False, id="engine")
+            yield Label("Carpeta mods/ (la que está junto al ejecutable del juego)")
+            yield Input(str(game.mods_dir) if game else "", placeholder="/ruta/al/juego/mods", id="path")
             yield Label("", id="error", classes="dialog-error")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Guardar", id="save", variant="primary")
                 yield Button("Cancelar", id="cancel")
 
     def on_mount(self) -> None:
-        self.query_one(Input).focus()
+        self.query_one("#name", Input).focus()
+
+    @on(OptionList.OptionSelected, "#proposals")
+    def _use_proposal(self, event: OptionList.OptionSelected) -> None:
+        game = self.proposals[int(event.option.id)]
+        self.query_one("#name", Input).value = game.name
+        self.query_one("#engine", Select).value = game.engine
+        self.query_one("#path", Input).value = str(game.mods_dir)
+        self.query_one("#path", Input).focus()
 
     def _submit(self) -> None:
-        raw = self.query_one(Input).value.strip()
-        path = Path(raw).expanduser() if raw else None
-        if path is None or not path.is_dir():
-            self.query_one("#error", Label).update("Esa carpeta no existe.")
-            return
-        self.dismiss(path.resolve())
+        name = self.query_one("#name", Input).value.strip()
+        raw = self.query_one("#path", Input).value.strip()
+        error = self.query_one("#error", Label)
+        if not name:
+            error.update("Escribe un nombre.")
+        elif name in self.taken:
+            error.update(f"Ya hay un juego llamado {name}.")
+        elif not raw:
+            error.update("Escribe la ruta de la carpeta mods/.")
+        else:
+            engine = self.query_one("#engine", Select).value
+            self.dismiss(Game(name, str(engine), Path(raw).expanduser()))
 
     @on(Input.Submitted)
     def _submitted(self) -> None:
@@ -105,6 +162,34 @@ class ModsDirDialog(ModalScreen["Path | None"]):
             self._submit()
         else:
             self.dismiss(None)
+
+
+class GamePickerDialog(ModalScreen["str | None"]):
+    """Choose the active game. Dismisses with its name or None."""
+
+    BINDINGS = [Binding("escape", "dismiss(None)", "Cancelar")]
+
+    def __init__(self, games: list[Game], active: str | None) -> None:
+        super().__init__()
+        self.games, self.active = games, active
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog wide"):
+            yield Label("Juego activo", classes="dialog-title")
+            yield OptionList(*[
+                Option(f"{'● ' if g.name == self.active else '  '}{g.name}  [{engines.label(g.engine)}]", id=g.name)
+                for g in self.games
+            ], id="games")
+
+    def on_mount(self) -> None:
+        games = self.query_one("#games", OptionList)
+        games.focus()
+        names = [g.name for g in self.games]
+        games.highlighted = names.index(self.active) if self.active in names else 0
+
+    @on(OptionList.OptionSelected)
+    def _selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option.id)
 
 
 class InstallDialog(ModalScreen["Path | None"]):

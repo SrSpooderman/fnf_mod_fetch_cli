@@ -93,3 +93,36 @@ ModalScreen {
 #bar {
     margin-bottom: 1;
 }
+
+.dialog.wide {
+    width: 90;
+}
+
+.dialog Input, .dialog Select {
+    margin-bottom: 1;
+}
+
+#proposals {
+    height: auto;
+    max-height: 8;
+    margin-bottom: 1;
+}
+
+#games {
+    height: 1fr;
+    border: none;
+}
+
+#config-help, #config-file {
+    margin: 0 1;
+    color: $text-muted;
+}
+
+#config-buttons {
+    height: auto;
+    margin: 0 1;
+}
+
+#config-buttons Button {
+    margin-right: 1;
+}

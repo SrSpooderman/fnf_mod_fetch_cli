@@ -7,11 +7,12 @@ import pytest
 
 from fnf_mod_fetch import installer
 from fnf_mod_fetch.gamebanana import ModDetails, ModFile
-from tests.conftest import make_zip
+from tests.conftest import CODENAME, EXE, LEGACY, PSYCH, VSLICE, make_zip
 
 
-def details(category="Mod Folders", files=None, name="Mi Mod"):
-    return ModDetails(1, name, "autor", category, "https://gamebanana.com/mods/1", "", 0, 0, files or [])
+def details(category_id=PSYCH, files=None, name="Mi Mod"):
+    return ModDetails(1, name, "autor", "", "https://gamebanana.com/mods/1", "", 0, 0, files or [],
+                      category_id=category_id)
 
 
 def mod_file(name="mod.zip", url="http://x/dl", md5=None):
@@ -22,6 +23,7 @@ def install(tmp_path, files, **kw):
     zip_path = tmp_path / "in.zip"
     zip_path.write_bytes(make_zip(files))
     mods = tmp_path / "mods"
+    mods.mkdir(exist_ok=True)
     return installer.install_zip(zip_path, mods, "Mi Mod", **kw), mods
 
 
@@ -37,9 +39,29 @@ def test_safe_folder_name(raw, expected):
 
 
 def test_blocking_reason():
-    assert installer.blocking_reason(details("Executables"), mod_file()) is not None
+    assert installer.blocking_reason(details(EXE), mod_file()) is not None
     assert installer.blocking_reason(details(), mod_file("mod.rar")) is not None
     assert installer.blocking_reason(details(), mod_file("MOD.ZIP")) is None
+
+
+@pytest.mark.parametrize("category,game_engine,warns", [
+    (PSYCH, "psych", False),
+    (VSLICE, "psych", True),
+    (CODENAME, "vslice", True),
+    (LEGACY, "psych", False),
+])
+def test_engine_mismatch(category, game_engine, warns):
+    assert (installer.engine_mismatch(details(category), game_engine) is not None) == warns
+
+
+def test_missing_mods_dir_is_never_created(fake_gb, client, tmp_path):
+    fake_gb.add_mod(5, "Mod", {"mod.zip": make_zip({"data/x": "1"})})
+    d = client.details(5)
+    before = len(fake_gb.requests)
+    with pytest.raises(installer.MissingModsDirError):
+        installer.install_mod(d, d.files[0], tmp_path / "no-existe")
+    assert not (tmp_path / "no-existe").exists()
+    assert len(fake_gb.requests) == before  # nothing downloaded
 
 
 # --------------------------------------------------------------- folder layout
@@ -95,6 +117,7 @@ def test_symlinks_are_rejected(tmp_path):
         archive.writestr(info, "/etc/passwd")
     zip_path = tmp_path / "in.zip"
     zip_path.write_bytes(buffer.getvalue())
+    (tmp_path / "mods").mkdir()
     with pytest.raises(installer.InstallError, match="enlace"):
         installer.install_zip(zip_path, tmp_path / "mods", "Mi Mod")
 
@@ -107,6 +130,7 @@ def test_full_game_zip_is_rejected(tmp_path):
 def test_invalid_and_empty_zip(tmp_path):
     bad = tmp_path / "bad.zip"
     bad.write_bytes(b"no soy un zip")
+    (tmp_path / "mods").mkdir()
     with pytest.raises(installer.InstallError, match="zip válido"):
         installer.install_zip(bad, tmp_path / "mods", "Mi Mod")
     with pytest.raises(installer.InstallError, match="vacío"):
@@ -151,22 +175,22 @@ def test_list_installed_ignores_files_and_hidden(tmp_path):
 
 
 # --------------------------------------------------------------- download (HTTP)
-def test_full_install_from_server(fake_gb, client, tmp_path):
+def test_full_install_from_server(fake_gb, client, mods_dir):
     fake_gb.add_mod(5, "Mod: Real", {"mod.zip": make_zip({"Mod/data/x.json": "1"})})
     d = client.details(5)
     seen = []
-    target = installer.install_mod(d, d.files[0], tmp_path / "mods", progress=lambda r, t: seen.append((r, t)))
+    target = installer.install_mod(d, d.files[0], mods_dir, progress=lambda r, t: seen.append((r, t)))
     assert target.name == "Mod Real" and (target / "data" / "x.json").exists()
     assert seen[-1][0] == seen[-1][1] > 0
-    assert [p.name for p in (tmp_path / "mods").iterdir()] == ["Mod Real"]
+    assert [p.name for p in mods_dir.iterdir()] == ["Mod Real"]
 
 
-def test_md5_mismatch_is_rejected_and_cleaned(fake_gb, client, tmp_path):
+def test_md5_mismatch_is_rejected_and_cleaned(fake_gb, client, mods_dir):
     fake_gb.add_mod(6, "Roto", {"mod.zip": make_zip({"data/x": "1"})}, bad_md5=True)
     d = client.details(6)
     with pytest.raises(installer.InstallError, match="MD5"):
-        installer.install_mod(d, d.files[0], tmp_path / "mods")
-    assert list((tmp_path / "mods").iterdir()) == []
+        installer.install_mod(d, d.files[0], mods_dir)
+    assert list(mods_dir.iterdir()) == []
 
 
 def test_download_http_error_and_cancel(fake_gb, tmp_path):
@@ -179,7 +203,7 @@ def test_download_http_error_and_cancel(fake_gb, tmp_path):
 
 
 def test_install_mod_refuses_executables_before_downloading(fake_gb, client, tmp_path):
-    fake_gb.add_mod(8, "Juego", {"juego.zip": b"x"}, category="Executables")
+    fake_gb.add_mod(8, "Juego", {"juego.zip": b"x"}, category=EXE)
     d = client.details(8)
     before = len(fake_gb.requests)
     with pytest.raises(installer.InstallError, match="juego completo"):

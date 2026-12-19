@@ -1,7 +1,8 @@
-"""Main Textual application: search tab and installed mods tab."""
+"""Main Textual application: search, installed mods and configuration tabs."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from rich.text import Text
@@ -9,13 +10,16 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Footer, Header, Input, Label, OptionList, Static, TabbedContent, TabPane
+from textual.widgets import (Button, Footer, Header, Input, Label, OptionList, Static, TabbedContent,
+                             TabPane)
 from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
-from fnf_mod_fetch import config, installer
+from fnf_mod_fetch import config, detect, engines, installer
+from fnf_mod_fetch.config import ConfigError, Game, Settings
 from fnf_mod_fetch.gamebanana import GameBananaClient, GameBananaError, ModDetails, ModFile, ModSummary
-from fnf_mod_fetch.tui.dialogs import ConfirmDialog, InstallDialog, MessageDialog, ModsDirDialog
+from fnf_mod_fetch.tui.dialogs import (ConfirmDialog, GameFormDialog, GamePickerDialog, InstallDialog,
+                                       MessageDialog, MissingDirDialog)
 
 
 def human_size(n: float) -> str:
@@ -37,20 +41,31 @@ class InstalledList(OptionList):
     BINDINGS = [Binding("delete", "app.remove_selected", "Eliminar")]
 
 
+class GamesList(OptionList):
+    BINDINGS = [Binding("delete", "app.delete_game", "Quitar juego"), Binding("e", "app.edit_game", "Editar")]
+
+
 class FnfModFetchApp(App):
     TITLE = "fnf-mod-fetch"
     CSS_PATH = "app.tcss"
     BINDINGS = [
         Binding("slash", "focus_search", "Buscar"),
-        Binding("o", "open_page", "Abrir en navegador"),
-        Binding("m", "choose_mods_dir", "Carpeta de mods"),
+        Binding("t", "toggle_scope", "Motor/Todo"),
+        Binding("g", "pick_game", "Juego"),
+        Binding("o", "open_page", "Navegador"),
+        Binding("c", "show_config", "Configuración"),
         Binding("q", "quit", "Salir"),
     ]
 
-    def __init__(self, client: GameBananaClient, mods_dir: Path | None) -> None:
+    def __init__(self, client: GameBananaClient, settings: Settings | None,
+                 override: Game | None = None, home: Path | None = None) -> None:
         super().__init__()
         self.client = client
-        self.mods_dir = mods_dir
+        self.first_run = settings is None or not settings.games
+        self.settings = settings or Settings()
+        self.override = override  # one-off --game/--mods-dir, never saved
+        self.home = home
+        self.scope = self.settings.scope
         self.query_text = ""
         self.page = 1
         self.has_more = False
@@ -58,6 +73,14 @@ class FnfModFetchApp(App):
         self.details_cache: dict[int, ModDetails] = {}
         self.current: ModDetails | None = None
         self.installed: set[int] = set()
+
+    @property
+    def game(self) -> Game | None:
+        return self.override or self.settings.active_game
+
+    @property
+    def search_engine(self) -> str | None:
+        return self.game.engine if self.game and self.scope == "engine" else None
 
     # ---------------------------------------------------------------- layout
     def compose(self) -> ComposeResult:
@@ -77,33 +100,222 @@ class FnfModFetchApp(App):
             with TabPane("Instalados", id="tab-installed"):
                 yield Label("", id="installed-info")
                 yield InstalledList(id="installed")
+            with TabPane("Configuración", id="tab-config"):
+                yield Label("Juegos configurados (● = activo). Enter activa, e edita, Supr quita.", id="config-help")
+                yield GamesList(id="games")
+                with Horizontal(id="config-buttons"):
+                    yield Button("Añadir", id="game-add", variant="primary")
+                    yield Button("Editar", id="game-edit")
+                    yield Button("Activar", id="game-activate")
+                    yield Button("Quitar", id="game-delete", variant="error")
+                    yield Button("", id="scope-toggle")
+                yield Label("", id="config-file")
         yield Footer()
 
     def on_mount(self) -> None:
-        self._update_subtitle()
-        if self.mods_dir is None:
-            self.push_screen(ModsDirDialog(), self._mods_dir_chosen)
+        self._refresh_all()
+        if self.game is None:
+            self._first_run()
         else:
-            self._refresh_installed()
+            self._check_game_dir(self.game)
         self.run_search()
 
-    def _update_subtitle(self) -> None:
-        self.sub_title = f"mods: {self.mods_dir}" if self.mods_dir else "sin carpeta de mods (pulsa m)"
-
-    # ---------------------------------------------------------------- mods folder
-    def _mods_dir_chosen(self, path: Path | None) -> None:
-        if path is None:
-            if self.mods_dir is None:
-                self.notify("Sin carpeta de mods no se puede instalar. Pulsa m para elegirla.", severity="warning")
-            return
-        self.mods_dir = path
-        config.save_mods_dir(path)
-        self._update_subtitle()
+    def _refresh_all(self) -> None:
+        game = self.game
+        scope = engines.label(self.search_engine) if self.search_engine else "todo FNF"
+        if game:
+            extra = " (temporal)" if self.override else ""
+            self.sub_title = f"{game.name}{extra} · {engines.label(game.engine)} · búsqueda: {scope}"
+        else:
+            self.sub_title = "sin juego configurado (pulsa c)"
         self._refresh_installed()
-        self.notify(f"Carpeta guardada: {path}")
+        self._refresh_games()
 
-    def action_choose_mods_dir(self) -> None:
-        self.push_screen(ModsDirDialog(self.mods_dir), self._mods_dir_chosen)
+    # ---------------------------------------------------------------- games and folders
+    @work(thread=True, exclusive=True, group="detect")
+    def _first_run(self) -> None:
+        proposals = detect.proposals(self.home)
+        self.call_from_thread(self._open_game_form, None, proposals, "Primer arranque: configura tu juego")
+
+    def _open_game_form(self, game: Game | None = None, proposals: list[Game] | None = None,
+                        title: str = "Juego", then: Callable[[Game], None] | None = None) -> None:
+        """Show the game form; on save, check the folder and store the game."""
+        old_name = game.name if game and self.settings.get(game.name) else None
+
+        def submitted(result: Game | None) -> None:
+            if result is None:
+                if self.game is None:
+                    self.notify("Sin juego configurado no se puede instalar. Pulsa c para configurarlo.",
+                                severity="warning")
+                return
+
+            def saved(final: Game) -> None:
+                try:
+                    self.settings.upsert(final, old_name)
+                    config.save(self.settings)
+                except (ConfigError, OSError) as exc:
+                    self.notify(str(exc), severity="error")
+                    return
+                self.notify(f"Guardado {final.name}")
+                self._game_changed()
+                if then:
+                    then(final)
+
+            self._ensure_dir(result, saved, retry=lambda g: self._open_game_form(g, None, title, then))
+
+        self.push_screen(GameFormDialog(game, proposals, {g.name for g in self.settings.games}, title), submitted)
+
+    def _ensure_dir(self, game: Game, ok: Callable[[Game], None], retry: Callable[[Game], None]) -> None:
+        """Call ``ok`` once the game's folder exists, asking the user if not.
+
+        Why it exists: RF-16 says a missing folder is never created silently.
+        The dialog offers create (then ``ok``), choose another location
+        (``retry``, which reopens the form) or cancel (nothing happens).
+        """
+        if game.mods_dir.is_dir():
+            ok(game)
+            return
+
+        def chosen(choice: str | None) -> None:
+            if choice == "create":
+                try:
+                    game.mods_dir.mkdir(parents=True)
+                except OSError as exc:
+                    self.notify(f"No se pudo crear: {exc}", severity="error")
+                    return
+                self.notify(f"Carpeta creada: {game.mods_dir}")
+                ok(game)
+            elif choice == "other":
+                retry(game)
+
+        self.push_screen(MissingDirDialog(game.mods_dir), chosen)
+
+    def _check_game_dir(self, game: Game, then: Callable[[Game], None] | None = None) -> None:
+        """Make sure the active game's folder exists before using it."""
+        def ok(final: Game) -> None:
+            if self.override is not None:
+                self.override = final
+            self._game_changed()
+            if then:
+                then(final)
+
+        def retry(g: Game) -> None:
+            if self.override is not None:
+                # One-off folder (--mods-dir): ask again, but never save it.
+                self.push_screen(GameFormDialog(g, title="Carpeta para esta ejecución"),
+                                 lambda r: self._set_override(r, then) if r else None)
+            else:
+                self._open_game_form(g, title=f"Editar {g.name}", then=then)
+
+        self._ensure_dir(game, ok, retry)
+
+    def _set_override(self, game: Game, then: Callable[[Game], None] | None) -> None:
+        self.override = game
+        self._check_game_dir(game, then)
+
+    def _game_changed(self) -> None:
+        self._refresh_all()
+        self.run_search()
+
+    def action_pick_game(self) -> None:
+        if not self.settings.games:
+            self.action_add_game()
+            return
+
+        def picked(name: str | None) -> None:
+            if name:
+                self._activate(name)
+
+        self.push_screen(GamePickerDialog(self.settings.games, self.settings.active), picked)
+
+    def _activate(self, name: str) -> None:
+        self.override = None
+        self.settings.active = name
+        config.save(self.settings)
+        game = self.settings.get(name)
+        self.notify(f"Juego activo: {name}")
+        if game:
+            self._check_game_dir(game)
+        self._game_changed()
+
+    def action_toggle_scope(self) -> None:
+        self.scope = "all" if self.scope == "engine" else "engine"
+        self.settings.scope = self.scope
+        if self.settings.games:
+            config.save(self.settings)
+        self.page = 1
+        self._game_changed()
+
+    def action_show_config(self) -> None:
+        self.query_one("#tabs", TabbedContent).active = "tab-config"
+        self.query_one("#games", GamesList).focus()
+
+    # ---------------------------------------------------------------- configuration tab
+    def _refresh_games(self) -> None:
+        games = self.query_one("#games", GamesList)
+        keep = games.highlighted
+        games.clear_options()
+        for g in self.settings.games:
+            line = Text()
+            line.append("● " if g.name == self.settings.active else "  ", style="bold green")
+            line.append(g.name, style="bold")
+            line.append(f"  [{engines.label(g.engine)}]", style="cyan")
+            line.append(f"\n    {g.mods_dir}", style="dim")
+            if not g.mods_dir.is_dir():
+                line.append("  (no existe)", style="bold yellow")
+            games.add_option(Option(line, id=g.name))
+        if self.settings.games:
+            games.highlighted = min(keep or 0, len(self.settings.games) - 1)
+        scope = "Búsqueda: motor del juego" if self.scope == "engine" else "Búsqueda: todo FNF"
+        self.query_one("#scope-toggle", Button).label = scope
+        self.query_one("#config-file", Label).update(f"Archivo: {config.config_path()}")
+
+    def _selected_game(self) -> Game | None:
+        games = self.query_one("#games", GamesList)
+        if games.highlighted is None or not self.settings.games:
+            return None
+        return self.settings.get(games.get_option_at_index(games.highlighted).id)
+
+    def action_add_game(self) -> None:
+        self._open_game_form(None, detect.proposals(self.home) if not self.settings.games else None, "Añadir juego")
+
+    def action_edit_game(self) -> None:
+        game = self._selected_game()
+        if game:
+            self._open_game_form(game, title=f"Editar {game.name}")
+
+    def action_delete_game(self) -> None:
+        game = self._selected_game()
+        if not game:
+            return
+
+        def confirmed(ok: bool | None) -> None:
+            if ok:
+                self.settings.remove(game.name)
+                config.save(self.settings)
+                self._game_changed()
+
+        self.push_screen(ConfirmDialog(f"¿Quitar {game.name} de la configuración? No se borra ningún archivo.",
+                                       "Quitar"), confirmed)
+
+    @on(OptionList.OptionSelected, "#games")
+    def _game_selected(self, event: OptionList.OptionSelected) -> None:
+        self._activate(event.option.id)
+
+    @on(Button.Pressed, "#config-buttons Button")
+    def _config_button(self, event: Button.Pressed) -> None:
+        actions = {
+            "game-add": self.action_add_game,
+            "game-edit": self.action_edit_game,
+            "game-delete": self.action_delete_game,
+            "scope-toggle": self.action_toggle_scope,
+        }
+        if event.button.id == "game-activate":
+            game = self._selected_game()
+            if game:
+                self._activate(game.name)
+        elif event.button.id in actions:
+            actions[event.button.id]()
 
     # ---------------------------------------------------------------- search
     def action_focus_search(self) -> None:
@@ -127,10 +339,10 @@ class FnfModFetchApp(App):
     @work(thread=True, exclusive=True, group="search")
     def run_search(self) -> None:
         worker = get_current_worker()
-        query, page = self.query_text, self.page
+        query, page, engine = self.query_text, self.page, self.search_engine
         self.call_from_thread(self.query_one("#page-info", Label).update, "Buscando…")
         try:
-            mods, more = self.client.search(query, page)
+            mods, more = self.client.search(query, page, engine)
         except GameBananaError as exc:
             if not worker.is_cancelled:
                 self.call_from_thread(self.query_one("#page-info", Label).update, f"Error: {exc}")
@@ -142,8 +354,11 @@ class FnfModFetchApp(App):
         text = Text(mod.name)
         if mod.id in self.installed:
             text.append("  ✓", style="bold green")
+        tag = engines.tag(mod.engine)
         if mod.is_executable:
             text.append("  [EXE]", style="bold yellow")
+        elif tag and self.game and mod.engine != self.game.engine:
+            text.append(f"  [{tag}]", style="bold magenta")
         text.append(f"\n  {mod.author}", style="dim")
         return text
 
@@ -193,9 +408,14 @@ class FnfModFetchApp(App):
         self.current = d
         text = Text()
         text.append(d.name + "\n", style="bold")
-        text.append(f"{d.author} · {d.category} · {d.downloads} descargas · {d.likes} me gusta\n", style="dim")
+        engine = d.engine
+        kind = "Juego completo" if d.is_executable else (engines.label(engine) if engine else d.category)
+        text.append(f"{d.author} · {kind} · {d.downloads} descargas · {d.likes} me gusta\n", style="dim")
         if d.is_executable:
             text.append("Juego completo: no se instala como mod.\n", style="bold yellow")
+        elif self.game and installer.engine_mismatch(d, self.game.engine):
+            text.append(f"Es para {engines.label(engine)}: puede no funcionar en {self.game.name}.\n",
+                        style="bold magenta")
         if d.id in self.installed:
             text.append("Instalado.\n", style="bold green")
         text.append(d.url + "\n\n", style="underline")
@@ -244,35 +464,45 @@ class FnfModFetchApp(App):
             self.start_install(self.current, file)
 
     def start_install(self, details: ModDetails, file: ModFile) -> None:
-        if self.mods_dir is None:
-            def chosen(path: Path | None) -> None:
-                self._mods_dir_chosen(path)
-                if path is not None:
-                    self.start_install(details, file)
-
-            self.push_screen(ModsDirDialog(), chosen)
+        """Run the checks of the install flow, then the download dialog."""
+        game = self.game
+        if game is None:
+            self._open_game_form(None, detect.proposals(self.home), "Configura tu juego",
+                                 then=lambda _: self.start_install(details, file))
             return
         reason = installer.blocking_reason(details, file)
         if reason:
             self.push_screen(MessageDialog("No se puede instalar", reason))
             return
-        target = self.mods_dir / installer.safe_folder_name(details.name)
+        warning = installer.engine_mismatch(details, game.engine)
+        if warning:
+            def accepted(ok: bool | None) -> None:
+                if ok:
+                    self._check_game_dir(game, lambda g: self._confirm_overwrite(details, file, g))
+
+            self.push_screen(ConfirmDialog(f"{warning}\n¿Instalar igualmente?", "Instalar"), accepted)
+        else:
+            self._check_game_dir(game, lambda g: self._confirm_overwrite(details, file, g))
+
+    def _confirm_overwrite(self, details: ModDetails, file: ModFile, game: Game) -> None:
+        target = game.mods_dir / installer.safe_folder_name(details.name)
         if target.exists():
             def confirmed(ok: bool | None) -> None:
                 if ok:
-                    self._run_install(details, file, overwrite=True)
+                    self._run_install(details, file, game, overwrite=True)
 
-            self.push_screen(ConfirmDialog(f"Ya existe {target.name} en mods/. ¿Sobrescribirlo?", "Sobrescribir"), confirmed)
+            self.push_screen(ConfirmDialog(f"Ya existe {target.name} en mods/. ¿Sobrescribirlo?",
+                                           "Sobrescribir"), confirmed)
         else:
-            self._run_install(details, file, overwrite=False)
+            self._run_install(details, file, game, overwrite=False)
 
-    def _run_install(self, details: ModDetails, file: ModFile, overwrite: bool) -> None:
+    def _run_install(self, details: ModDetails, file: ModFile, game: Game, overwrite: bool) -> None:
         def done(path: Path | None) -> None:
             if path is not None:
                 self.notify(f"Instalado en {path.name}. Actívalo en el menú Mods del juego.")
             self._refresh_installed()
 
-        self.push_screen(InstallDialog(details, file, self.mods_dir, overwrite), done)
+        self.push_screen(InstallDialog(details, file, game.mods_dir, overwrite), done)
 
     def action_open_page(self) -> None:
         if self.current is not None:
@@ -280,7 +510,9 @@ class FnfModFetchApp(App):
 
     # ---------------------------------------------------------------- installed
     def _refresh_installed(self) -> None:
-        mods = installer.list_installed(self.mods_dir) if self.mods_dir else []
+        game = self.game
+        exists = bool(game and game.mods_dir.is_dir())
+        mods = installer.list_installed(game.mods_dir) if exists else []
         self.installed = {m.mod_id for m in mods if m.mod_id is not None}
         lst = self.query_one("#installed", InstalledList)
         lst.clear_options()
@@ -289,7 +521,13 @@ class FnfModFetchApp(App):
             if m.mod_id:
                 prompt.append(f"  GameBanana {m.mod_id}", style="dim")
             lst.add_option(Option(prompt, id=m.folder))
-        info = "Supr para eliminar el mod seleccionado." if mods else "No hay mods instalados."
+        if game is None:
+            info = "No hay juego configurado. Pulsa c."
+        elif not exists:
+            info = f"{game.name}: la carpeta {game.mods_dir} no existe."
+        else:
+            info = f"{game.name} · {game.mods_dir}\n" + ("Supr para eliminar el mod seleccionado."
+                                                        if mods else "No hay mods instalados.")
         self.query_one("#installed-info", Label).update(info)
         self._refresh_result_marks()
         if self.current is not None:
@@ -297,7 +535,8 @@ class FnfModFetchApp(App):
 
     def action_remove_selected(self) -> None:
         lst = self.query_one("#installed", InstalledList)
-        if lst.highlighted is None or self.mods_dir is None:
+        game = self.game
+        if lst.highlighted is None or game is None:
             return
         folder = lst.get_option_at_index(lst.highlighted).id
 
@@ -305,7 +544,7 @@ class FnfModFetchApp(App):
             if not ok:
                 return
             try:
-                installer.remove_mod(self.mods_dir, folder)
+                installer.remove_mod(game.mods_dir, folder)
             except (installer.InstallError, OSError) as exc:
                 self.notify(str(exc), severity="error")
             else:

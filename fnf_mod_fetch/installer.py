@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from fnf_mod_fetch import engines
 from fnf_mod_fetch.gamebanana import TIMEOUT, USER_AGENT, ModDetails, ModFile
 
 MARKER = ".fnf-mod-fetch.json"
@@ -36,6 +37,14 @@ ProgressCallback = Callable[[int, int], None]
 
 class InstallError(Exception):
     """The mod cannot be installed. The message is meant for the user."""
+
+
+class MissingModsDirError(InstallError):
+    """The mods folder does not exist. It is never created implicitly."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"La carpeta de mods no existe: {path}")
+        self.path = path
 
 
 class ModExistsError(InstallError):
@@ -73,6 +82,25 @@ def blocking_reason(details: ModDetails, file: ModFile) -> str | None:
             f"Descárgalo desde {details.url}."
         )
     return None
+
+
+def engine_mismatch(details: ModDetails, game_engine: str) -> str | None:
+    """Return a warning if the mod targets another engine than the game.
+
+    Mods whose engine is unknown (legacy or other categories) give no warning.
+    """
+    mod_engine = details.engine
+    if mod_engine in engines.ENGINES and mod_engine != game_engine:
+        return (
+            f"Este mod es para {engines.label(mod_engine)} y el juego activo usa "
+            f"{engines.label(game_engine)}. Puede que no funcione."
+        )
+    return None
+
+
+def require_mods_dir(mods_dir: Path) -> None:
+    if not mods_dir.is_dir():
+        raise MissingModsDirError(mods_dir)
 
 
 def list_installed(mods_dir: Path) -> list[InstalledMod]:
@@ -188,11 +216,12 @@ def install_zip(zip_path: Path, mods_dir: Path, folder: str, overwrite: bool = F
                 marker: dict | None = None) -> Path:
     """Extract a mod zip into ``mods_dir/folder`` and return the final path.
 
-    Raises ModExistsError if the folder exists and ``overwrite`` is False, and
-    InstallError for invalid or unsafe archives. The existing folder is only
-    replaced after the new content was extracted successfully.
+    Raises MissingModsDirError if ``mods_dir`` does not exist, ModExistsError
+    if the folder exists and ``overwrite`` is False, and InstallError for
+    invalid or unsafe archives. The existing folder is only replaced after the
+    new content was extracted successfully.
     """
-    mods_dir.mkdir(parents=True, exist_ok=True)
+    require_mods_dir(mods_dir)
     target = _inside(mods_dir, folder)
     if target.exists() and not overwrite:
         raise ModExistsError(target)
@@ -218,15 +247,18 @@ def install_zip(zip_path: Path, mods_dir: Path, folder: str, overwrite: bool = F
 def install_mod(details: ModDetails, file: ModFile, mods_dir: Path, overwrite: bool = False,
                 progress: ProgressCallback | None = None,
                 cancelled: Callable[[], bool] | None = None) -> Path:
-    """Check, download and install one file of a mod. Returns the mod folder."""
+    """Check, download and install one file of a mod. Returns the mod folder.
+
+    Raises MissingModsDirError before downloading if ``mods_dir`` is missing.
+    """
     reason = blocking_reason(details, file)
     if reason:
         raise InstallError(reason)
+    require_mods_dir(mods_dir)
     folder = safe_folder_name(details.name)
     target = mods_dir / folder
     if target.exists() and not overwrite:
         raise ModExistsError(target)
-    mods_dir.mkdir(parents=True, exist_ok=True)
     # Download next to the destination: /tmp is often RAM-backed and mods can
     # be hundreds of MB.
     with tempfile.TemporaryDirectory(prefix=".fnf-mod-fetch-dl-", dir=mods_dir) as tmp:
